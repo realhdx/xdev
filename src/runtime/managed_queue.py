@@ -195,7 +195,7 @@ def _next(api, settings, seconds):
         wire = base64.b64decode(msg["Body"], validate=True)
         topic = f"{mail.PREFIX}.{settings.local}.{token}"
         source, letter, notice, requested = mail._unpack(settings, topic, wire, context=_context(url))
-        item = mail._receive(settings, source, letter, notice, requested)
+        item = mail._receive(settings, source, letter, notice, requested, route="sqs")
     except (ValueError, binascii.Error, RecursionError):
         # A poison message must not block its FIFO group. Never include its contents in the report.
         item = {"status": "rejected", "provider_message_id": msg.get("MessageId")}

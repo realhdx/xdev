@@ -16,6 +16,7 @@ class SessionRelayTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        self.enterContext(patch("src.runtime.wake_worker.ensure", return_value="started"))
         base = Path(temp.name)
         self.key = base / "shared.key"
         self.key.write_text("ab" * 32)
@@ -144,6 +145,130 @@ class SessionRelayTests(unittest.TestCase):
             self.assertEqual(relay._receive(self.dest, *args)["session_notification"]["status"], "unknown")
             self.assertTrue(relay._receive(self.dest, *args)["session_notification"]["repeat_suppressed"])
             self.assertEqual(spy.call_count, 1)
+
+    def test_authorized_original_is_woken_after_initial_miss_and_reports_placement(self):
+        from src.runtime import mail_lifecycle, wake_recovery
+        request = relay._unpack(self.dest, *self.packed(communication_intent="request_reply"))
+        native = {"ok": True, "status": "admitted", "admission_evidence": "portable_host_ack",
+                  "host_placement": "current_turn"}
+        with patch("src.runtime.wake_worker.ensure", return_value="started") as worker, \
+                patch.object(relay.sessions, "notify", side_effect=[{"status": "requires_activation"}, native]) as host, \
+                patch.object(wake_recovery, "_ready", return_value=True):
+            stored = relay._receive(self.dest, *request)
+            self.assertTrue(stored["wake_recovery"]["scheduled"])
+            worker.assert_called_once_with(self.dest.root)
+            grant = relay.wake_authorizer(self.dest.root, "relay")
+            result = wake_recovery.tick(self.dest.root, route="relay", allows=grant)
+            self.assertEqual(result["items"][0]["status"], "wake_accepted")
+            self.assertEqual(wake_recovery.tick(self.dest.root, route="relay", allows=grant)["processed"], 0)
+            self.assertEqual([call.args[1]["id"] for call in host.call_args_list], ["id-1", "id-1"])
+        state = mail_lifecycle.apply(self.dest.root, {"op": "status", "id": "id-1", "actor": self.a,
+                                    "operation_id": mail_lifecycle.HOST_PLACEMENT_QUERY},
+                                    authenticated_peer="alpha", expected_target=self.b)
+        self.assertEqual(state["host_placement"], "current_turn")
+        self.assertIsNone(state["read_at"])
+
+    def test_recovery_failure_does_not_change_inbox_or_native_acceptance(self):
+        import sqlite3
+        request = relay._unpack(self.dest, *self.packed())
+        with patch.object(relay.sessions, "notify", return_value={"ok": True, "status": "queued"}), \
+                patch("src.runtime.wake_recovery.remember", side_effect=sqlite3.OperationalError()):
+            item = relay._receive(self.dest, *request)
+        self.assertEqual(item["inbox_status"], "received")
+        self.assertEqual(item["session_notification"]["delivery_receipt"]["scope"], "next_turn")
+        self.assertEqual(item["wake_recovery"]["status"], "unverified")
+
+    def test_managed_queue_recovery_uses_only_its_own_current_grant(self):
+        from src.runtime import wake_recovery
+        path = self.dest.root / "config.json"
+        config = json.loads(path.read_text())
+        config["managed_queue"] = {"peers": {"alpha": {"key_file": str(self.key), "receivers": [
+            {"client": "reviewer", "session": self.b["session"]}]}}}
+        path.write_text(json.dumps(config))
+        auth = relay.wake_authorizer(self.dest.root, "sqs")
+        self.assertTrue(auth("alpha", self.b))
+        request = relay._unpack(self.dest, *self.packed(communication_intent="request_action"))
+        with patch("src.runtime.wake_worker.ensure", return_value="started"), \
+                patch.object(relay.sessions, "notify", return_value={"status": "requires_activation"}) as host:
+            pending = relay._receive(self.dest, *request, route="sqs")["wake_recovery"]
+            self.assertTrue(pending["scheduled"])
+            config.pop("managed_queue")
+            path.write_text(json.dumps(config))
+            self.assertFalse(auth("alpha", self.b))
+            self.assertTrue(relay.wake_authorizer(self.dest.root, "relay")("alpha", self.b))
+            self.assertEqual(wake_recovery.tick(self.dest.root, route="sqs", allows=auth)["processed"], 1)
+            host.assert_called_once()
+
+    def test_relay_and_full_ssh_or_local_share_the_first_host_call_in_both_orders(self):
+        native = {"ok": True, "status": "admitted", "admission_evidence": "portable_host_ack",
+                  "host_placement": "current_turn"}
+        from src.cli import main
+        for ingress in ("local", "relay"):
+            with self.subTest(ingress=ingress):
+                identifier = "same-letter-" + ingress
+                notice, letter = {**self.notice, "id": identifier}, {**self.letter, "id": identifier}
+                messages.handle(self.dest.root, "deliver", letter)
+                wire = relay._unpack(self.dest, *relay._packet(self.source, letter, notice))
+                def local():
+                    return main._request(self.dest.root, "ai", "notify", notice)
+                def broker():
+                    return relay._receive(self.dest, *wire)["session_notification"]
+                first, second = (local, broker) if ingress == "local" else (broker, local)
+                with patch.object(relay.sessions, "notify", return_value=native) as host:
+                    first()
+                    repeat = second()
+                    self.assertEqual(repeat["status"], "already_accepted_by_host")
+                    self.assertEqual(repeat.get("host_placement") or repeat["delivery_receipt"]["scope"], "current_turn")
+                    host.assert_called_once()
+
+    def test_a_rejected_route_leaves_the_same_letter_available_to_another_authorized_route(self):
+        wire = relay._unpack(self.dest, *self.packed(communication_intent="request_action"))
+        with patch("src.runtime.wake_worker.ensure", return_value="started"), \
+                patch.object(relay.sessions, "notify", side_effect=[{"status": "requires_activation"},
+                             {"ok": True, "status": "queued"}]) as host:
+            first = relay._receive(self.dest, *wire)
+            self.assertTrue(first["wake_recovery"]["scheduled"])
+            second = relay._receive(self.dest, *wire, route="sqs")
+            self.assertEqual(second["session_notification"]["delivery_receipt"]["scope"], "next_turn")
+            self.assertEqual(host.call_count, 2)
+            self.assertEqual(host.call_args_list[0].args[1]["id"], host.call_args_list[1].args[1]["id"])
+
+    def test_wrong_local_notice_cannot_claim_a_legitimate_letters_gate(self):
+        wire = relay._unpack(self.dest, *self.packed())
+        messages.handle(self.dest.root, "deliver", self.letter)
+        with patch.object(relay.sessions, "notify", return_value={"ok": True, "status": "queued"}) as host:
+            with self.assertRaises(ValueError):
+                relay.notify_local(self.dest.root, {**self.notice, "session": "different"})
+            relay._receive(self.dest, *wire)
+            host.assert_called_once()
+
+    def test_public_manual_wake_can_proceed_after_a_concurrent_route_definitely_declines(self):
+        from src.adapters import inprocess_cli
+        entered, release = threading.Event(), threading.Event()
+        wire = relay._unpack(self.dest, *self.packed(communication_intent="request_action"))
+        def submit(_root, _notice):
+            if not entered.is_set():
+                entered.set()
+                release.wait(10)
+                return {"ok": False, "status": "requires_activation"}
+            return {"ok": True, "status": "admitted", "admission_evidence": "portable_host_ack",
+                    "host_placement": "current_turn"}
+        manual = ["ai", "--client", self.b["client"], "--session", self.b["session"], self.notice["id"]]
+        with ThreadPoolExecutor(1) as pool, patch.object(relay.sessions, "notify", side_effect=submit) as host, \
+                patch("src.runtime.wake_worker.ensure", return_value="started"):
+            first = pool.submit(relay._receive, self.dest, *wire)
+            try:
+                self.assertTrue(entered.wait(5))
+                busy = inprocess_cli.invoke(manual, root=self.dest.root)
+                self.assertTrue(busy["awaiting_native_result"])
+            finally:
+                release.set()
+            self.assertEqual(first.result()["session_notification"]["status"], "requires_activation")
+            self.assertEqual(inprocess_cli.invoke(manual, root=self.dest.root)["delivery_receipt"]["scope"], "current_turn")
+            self.assertEqual(inprocess_cli.invoke(manual, root=self.dest.root)["delivery_receipt"]["scope"], "current_turn")
+            self.assertEqual(relay._receive(self.dest, *wire)["session_notification"]["delivery_receipt"]["scope"],
+                             "current_turn")
+            self.assertEqual(host.call_count, 2)
 
     def test_explicit_queue_translates_to_native_option(self):
         args = relay._unpack(self.dest, *self.packed(recipient_endpoint={**self.b, "delivery": "queue"}))

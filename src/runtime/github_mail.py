@@ -131,6 +131,8 @@ def _http(host, method, path, headers, body=None, *, maximum=3_000_000):
         if len(data) > maximum:
             raise ValueError("Oversize GitHub mail response")
         return res.status, {k.lower(): v for k, v in res.getheaders()}, data
+    except (ssl.SSLEOFError, ssl.SSLZeroReturnError) as exc:
+        raise Unavailable("GitHub closed the TLS connection before the response completed") from exc
     except ssl.SSLError as exc:
         raise ValueError("GitHub TLS verification failed") from exc
     except (OSError, http.client.HTTPException) as exc:

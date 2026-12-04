@@ -2,6 +2,10 @@
 
 [简体中文](CHANGELOG.md) · **English**
 
+## Windows Pair 1.1.2 · 2026-12-04
+
+Supported recipients can wake the original chat in the background after a definite missed handoff. Sends, replies and group copies report what reached its destination and what can happen next. [Release notes](RELEASE-NOTES.en.md)
+
 ## Windows Pair 1.1.1 · 2026-11-27
 
 Senders can check delivery across routes using the original letter ID. A read by the addressed chat remains visible even if an earlier wake-up attempt failed. [Delivery status and upgrading](RELEASE-NOTES.en.md)

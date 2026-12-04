@@ -83,6 +83,18 @@ def _result(receipt, admission, already=False):
             "error_code": "WORKBUDDY_ADMISSION_UNVERIFIED", "native_state": state}
 
 
+def receiver_ready(root, session):
+    base = Path(root) / "state" / "workbuddy-sessions" / session
+    try:
+        bridge = _read(base / "bridge.json")
+        age = time.time() - bridge.get("observed_at_ms", 0) / 1000
+        return (bridge.get("schema") == SCHEMA and bridge.get("session_id") == session
+                and bridge.get("state") == "loaded" and -5 <= age <= FRESH_SECONDS
+                and not base.is_symlink() and not base.parent.is_symlink())
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _submit_legacy(root, identifier, session, steer=False, idle_only=False):
     if steer or idle_only:
         raise ValueError("WorkBuddy supports native queue delivery only")
@@ -113,15 +125,7 @@ def _submit_legacy(root, identifier, session, steer=False, idle_only=False):
             return {**receipt, "ok": False, "status": "unknown", "outcome": "unknown",
                     "error_code": "WORKBUDDY_RECEIPT_UNREADABLE",
                     **local_ipc.diagnostics(error, stage="workbuddy.receipt_read")}
-    try:
-        bridge = _read(base / "bridge.json")
-        age = time.time() - bridge.get("observed_at_ms", 0) / 1000
-        ready = (bridge.get("schema") == SCHEMA and bridge.get("session_id") == session
-                 and bridge.get("state") == "loaded" and -5 <= age <= FRESH_SECONDS
-                 and not base.is_symlink() and not base.parent.is_symlink())
-    except (OSError, ValueError, TypeError):
-        ready = False
-    if not ready:
+    if not receiver_ready(root, session):
         return {**receipt, "ok": False, "status": "requires_activation", "requires_activation": True,
                 "gui_required": True, "error_code": "WORKBUDDY_PLUGIN_NOT_ACTIVE",
                 "error_message": "Load xdev-session-receiver in the selected existing WorkBuddy chat; no notice was submitted."}

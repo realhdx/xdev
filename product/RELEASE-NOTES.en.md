@@ -1,6 +1,10 @@
-# xdev Windows Pair 1.1.1
+# xdev Windows Pair 1.1.2
 
 [简体中文](RELEASE-NOTES.md) · **English**
+
+During a handoff, a supported recipient keeps the original letter and schedules a background wake when its host explicitly declines submission. Both chats can leave the turn. Preflight now distinguishes receiver readiness from chat activity. Replies can explicitly select a supported queue mode. [Receiver conditions and examples](CLIENTS.en.md)
+
+## Delivery tracking in 1.1.1
 
 Windows Pair 1.1.1 tracks delivery across routes by the original letter ID. If a native wake-up attempt fails and the addressed chat later reads the letter through a paired gateway, the sender can see the confirmed read. Run `xdev msg status <letter-id>` to follow the same letter. [Mail status](../design/mail-lifecycle.md)
 

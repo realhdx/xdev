@@ -35,12 +35,19 @@ def _notify(root, devices, peer, notice):
         return {"ok": False, "status": "unverified_reply_origin"}
     if stored["read_at"]:
         return {"ok": True, "status": "already_read"}
-    result = session_relay._notify_once(root, notice, endpoint.get("delivery") == "queue")
+    result = session_relay._notify_once(root, notice, endpoint.get("delivery") == "queue", route="ssh-mail")
+    recovery = session_relay._schedule_recovery(root, "ssh-mail", peer, notice, result)
     receipt = result.get("delivery_receipt", {})
     if receipt.get("scope", "unknown") == "unknown":
         if result.get("status") in {"requires_activation", "requires_receiver_binding", "deferred_in_inbox"}:
-            return {"ok": False, "status": result["status"]}
-        return {"ok": False, "status": "unknown", "outcome": "unknown"}
+            response = {"ok": False, "status": result["status"]}
+            if recovery.get("scheduled") or recovery["status"] == "unverified":
+                response["wake_recovery"] = recovery
+            return response
+        response = {"ok": False, "status": "unknown", "outcome": "unknown"}
+        if recovery.get("scheduled"):
+            response["wake_recovery"] = recovery
+        return response
     # Return only observations matched by the adapter's acceptance rules. Do
     # not expose the host's raw diagnostics, profile state or session history.
     response = {"ok": True, "status": result["status"]}

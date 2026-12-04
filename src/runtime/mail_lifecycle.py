@@ -9,6 +9,9 @@ from src.runtime import messages, transport
 OPS = {"status", "recall", "replace", "correct", "progress"}
 WORK = {"pending", "in_progress", "blocked", "completed"}
 INTENT = {"undecided", "will_reply", "no_reply"}
+# Status is read-only and already accepts an opaque operation_id on older peers.
+# A requester with this marker understands the optional placement field.
+HOST_PLACEMENT_QUERY = "xdev.status.host-placement.v1"
 
 
 def removed_digest(row):
@@ -126,6 +129,14 @@ def apply(root, payload, *, authenticated_peer=None, expected_target=None):
             return denied
         current = _snapshot(db, row, root, receiver)
         if op == "status":
+            if payload.get("operation_id") == HOST_PLACEMENT_QUERY:
+                from src.adapters import mail_arrival
+                from src.runtime import wake_recovery
+                placement = wake_recovery.observation(root, ident).get("placement")
+                if placement is None and mail_arrival.host_accepted(root, row["seq"], ident, row["received_at"]):
+                    placement = "original_session"
+                if placement in {"current_turn", "original_session", "next_turn"}:
+                    current["host_placement"] = placement
             return current
         opid = payload.get("operation_id")
         if opid:

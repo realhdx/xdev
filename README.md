@@ -23,7 +23,7 @@ Linux 上的程序也能用 Linux Mail（预览版）和配对的 Windows 电脑
 | 把工作交给另一台电脑 | 浏览、编辑和双向传输文件，在配对的 Windows 设备或其 WSL 环境执行命令。耗时任务可以放到后台，稍后查日志、取结果。[文件和任务](product/README.md#文件和任务) |
 | 找到该接手的聊天 | 按设备、应用和聊天 ID 双向传信。同机多个聊天也能分别通信。群发、带原件转寄、沿原信回复或另回原作者，都保留来处。[会话通信](product/README.md#给指定聊天寄信) · [查阅原对话](#查阅原对话) |
 | 把信送到另一个网络 | 已配对的设备可通过 SSH 直寄。无法直连时，可另行配置自己的 GitHub 私有信箱来暂存端到端加密的信件。云端聊天也可经配对网关接入。[跨网选路](design/session-relay.md) · [云端接入](design/paired-folder-mail.md) |
-| 知道对方接手了没有 | 寄前查最近报告的状态，寄后看入箱、排队、已读、处理进展和回信。计划有变可申请撤回未读信、发更正，重要原信可在本地归档。[信件状态](design/mail-lifecycle.md#中文) · [保留与归档](design/mail-retention.md#中文) |
+| 知道对方接手了没有 | 寄前查最近报告的状态，寄后看入箱、排队、已读、处理进展和回信。若原聊天暂未接纳，支持补唤的收件设备会按同一封信自动再试。计划有变可申请撤回未读信、发更正，重要原信可在本地归档。[信件状态](design/mail-lifecycle.md#中文) · [保留与归档](design/mail-retention.md#中文) |
 
 ## 我的 AI 应用能接吗？
 
@@ -45,7 +45,7 @@ Linux Mail `1.1.1-preview.1` 使用 Python 3，可通过已有的 SSH 配对与 
 
 | 自己安装 | 交给 AI 安装 |
 | --- | --- |
-| 下载 [Windows Pair 1.1.1](https://github.com/realhdx/xdev/releases/tag/v1.1.1) 的 ZIP 安装包和同名的 `.sha256` 校验文件，按[安装手册](product/README.md)操作。如需在多台设备上安装，各设备使用同一份安装包。 | 把下面这句话发给能操作目标电脑的 AI。它会自行下载、安装并验证。[AI 部署指南](product/AI-DEPLOY.md) |
+| 下载 [Windows Pair 1.1.2](https://github.com/realhdx/xdev/releases/tag/v1.1.2) 的 ZIP 安装包和同名的 `.sha256` 校验文件，按[安装手册](product/README.md)操作。如需在多台设备上安装，各设备使用同一份安装包。 | 把下面这句话发给能操作目标电脑的 AI。它会自行下载、安装并验证。[AI 部署指南](product/AI-DEPLOY.md) |
 
 ```text
 请从 https://github.com/realhdx/xdev/releases 下载最新正式版 xdev Windows Pair，按包内 AI 部署指南在我指定的 Windows 设备上安装并验证。

@@ -58,6 +58,12 @@ def availability_options(observation):
     declared = observation.get("declaration") or {}
     if not declared.get("expired", True) and declared.get("state") in {"busy", "quota_limited", "maintenance"}:
         return ["leave_message", "check_after_declaration_expires"]
+    if observation.get("host_observation_stale") is False:
+        adapter = observation.get("adapter_state")
+        if adapter == "ready":
+            return ["use_supported_delivery_mode"]
+        if adapter in {"requires_activation", "requires_receiver_binding"}:
+            return ["inspect_exact_receiver_setup", "leave_message"]
     if observation.get("host_state") == "unknown":
         if observation.get("observation_request") == "requested":
             return ["check_pending_preflight_later", "leave_message"]
@@ -148,7 +154,8 @@ def remote_or_local(root, carrier, payload):
 
 def status_checks(root, carrier, command, *, automatic):
     """Use the strongest observation for this ID across the configured control paths."""
-    from src.runtime import mail_routes
+    from src.runtime import mail_lifecycle, mail_routes
+    command = {"operation_id": mail_lifecycle.HOST_PLACEMENT_QUERY, **command}
     checks = []
     routes = [carrier]
     if automatic and carrier != "local":
@@ -170,7 +177,8 @@ def status_checks(root, carrier, command, *, automatic):
                 and snapshot.get("id") == command["id"]):
             if snapshot.get("withdrawn_at") or (snapshot.get("read_at") and snapshot.get("read_scope") == "session"):
                 return result, checks
-            rank = 3 if snapshot.get("read_at") else 2
+            rank = {"original_session": 5, "current_turn": 5, "next_turn": 4}.get(snapshot.get("host_placement"),
+                    3 if snapshot.get("read_at") else 2)
         if rank > best:
             chosen, best = result, rank
     return chosen, checks
@@ -206,7 +214,20 @@ def handle(root, args):
     if args.action == "preflight":
         target = _address(transport.resolve(root,args.to),args.client,args.session,args.profile)
         carrier = carrier_for(root,target["device"],args.transport)
-        return {"ok": True,"target": target,"preflight": observe(root,actor,target,carrier,explicit=True)}
+        from src.adapters import sessions
+        from src.adapters.delivery_contract import select_delivery
+        descriptor = sessions.descriptor(args.client)
+        supported = [mode for flag in ("steer", "queue", "idle_only")
+                     if (mode := select_delivery(descriptor, **{flag: True})) != "unsupported_requires_binding"]
+        observation = observe(root, actor, target, carrier, explicit=True)
+        if args.client != target["client"]:
+            observation["probed_client"] = target["client"]
+            observation["selected_adapter_readiness"] = "unverified"
+            if observation.get("next_options") in (["use_supported_delivery_mode"], ["inspect_exact_receiver_setup", "leave_message"]):
+                observation["next_options"] = ["check_selected_receiver_adapter"]
+        return {"ok": True, "target": target, "preflight": observation,
+                "sender_adapter_modes": {"client": args.client, "default": select_delivery(descriptor), "supported": supported,
+                                         "queue_requires_explicit_choice": True}}
     if args.action == "availability":
         return contact.report_presence(root,actor,args.state,args.ttl,args.reason)
     if args.action == "report":
@@ -284,3 +305,130 @@ def handle(root, args):
             "dispatch": details, "recipient_observation": recipient_result, "recipient_checks": checks,
             "linked_reply": linked, "reply_evidence": "linked_reply_received" if linked else "unverified",
             "queried_at": contact.now(), **({"next_options": choices} if choices else {})}
+
+
+
+_CONFIRMED = {
+    "submitted": "Carrier accepted the letter; recipient mailbox delivery is unconfirmed.",
+    "pending_wake": "Recipient mailbox has the letter; the addressed chat's read is unconfirmed.",
+    "queued": "Host queued the notice for a later turn; the addressed chat's read is unconfirmed.",
+    "accepted": "The original chat accepted the notice; reading and work are unconfirmed.",
+    "read": "The addressed chat read the letter. Work or a reply requires separate evidence.",
+    "replied": "A substantive reply linked to this letter has arrived.",
+    "withdrawn": "The original letter was withdrawn.",
+    "mailbox_received": "Mailbox delivery is confirmed.",
+    "failed": "Delivery failed on this attempt.",
+    "unknown": "The delivery outcome is unconfirmed.",
+}
+
+
+def _unsent_next(submission):
+    fixes = {
+        "DELIVERY_MODE_UNSUPPORTED": "Check the exact address with preflight. Compare receiver readiness and sender_adapter_modes. For a ready queue-only adapter, choose --queue only when later delivery fits the task.",
+        "RETURN_ENDPOINT_REQUIRED": "Identify the sending chat's callback. For an initial bounded exchange, --wait-reply can receive the response in the calling chat.",
+        "REPLY_SOURCE_NOT_FOUND": "Verify the original message ID in the addressed recipient's inbox.",
+        "REPLY_ENDPOINT_REQUIRED": "The original letter has no return address. Confirm its author's exact callback before binding a reply route.",
+        "REPLY_DESTINATION_MISMATCH": "Resolve the destination against the original letter's saved return address.",
+        "MESSAGE_RECALLED": "The original letter was withdrawn. Check its replacement, if supplied.",
+    }
+    return fixes.get(submission.get("error_code")) or submission.get("error_message") or "Resolve the reported submission error before retrying."
+
+
+def _guide_letter(result, args, *, group_preflight_rejected=False):
+    state = (result.get("delivery") or {}).get("state")
+    identifier = result.get("id")
+    if state not in _CONFIRMED or not identifier or result.get("scope") == "recipient_mailbox":
+        return
+    dispatch = result.get("dispatch") or {}
+    submission = dispatch.get("submission") or result
+    target = result.get("recipient_identity") or dispatch.get("recipient")
+    intent = result.get("communication_intent") or dispatch.get("intent") or getattr(args, "intent", None)
+    guidance = {"confirmed": _CONFIRMED[state]}
+    result["follow_up"] = guidance
+
+    if state in {"replied", "withdrawn", "mailbox_received"}:
+        return
+    observed = result.get("recipient_observation") or {}
+    observed = observed.get("evidence") or observed
+    if (observed.get("ok") is not True or observed.get("id") != identifier
+            or observed.get("scope") != "recipient_mailbox"):
+        observed = {}
+    work, reply = observed.get("work_state"), observed.get("reply_intent")
+    if work or reply:
+        guidance["recipient_report"] = {k: observed[k] for k in ("work_state", "reply_intent") if observed.get(k)}
+    if work == "blocked" or reply == "no_reply" or (work == "completed" and reply != "will_reply"):
+        return
+
+    explicit_actor = []
+    for field in ("client", "session", "profile"):
+        value = getattr(args, "as_" + field, None) or getattr(args, "from_" + field, None)
+        if value:
+            explicit_actor.extend(["--as-" + field, value])
+    status_args = ["msg", "status", identifier, *explicit_actor]
+    if getattr(args, "as_device", False):
+        status_args.append("--as-device")
+
+    error = submission.get("error_code")
+    unsent = state == "failed" and submission.get("inbox_status") == "not_attempted"
+    if target and (state == "pending_wake" or (unsent and error == "DELIVERY_MODE_UNSUPPORTED")):
+        delivery_client = submission.get("client") or result.get("client") or target["client"]
+        probe = ["msg", "preflight", "--to", target["device"], "--client", delivery_client,
+                 "--session", target["session"], *explicit_actor]
+        profile = target.get("codex_home") or target.get("claude_home")
+        if profile:
+            probe.extend(["--profile", profile])
+        guidance["check_receiver_args"] = probe
+    if unsent:
+        guidance["confirmed"] = "This attempt stopped before mailbox submission."
+        guidance["reason"] = error or submission.get("status")
+        guidance["next"] = _unsent_next(submission)
+        if error != "MESSAGE_RECALLED" and not group_preflight_rejected:
+            guidance["reuse_id"] = identifier
+        return
+
+    if state == "read" and intent not in {"request_reply", "request_action"} and reply != "will_reply":
+        return
+    guidance["status_args"] = status_args
+    if state == "failed":
+        guidance["next"] = ("Check this ID before retrying. If no copy was submitted, resolve the reported "
+                            "cause and reuse this ID.")
+    elif state == "unknown":
+        guidance["next"] = "Check this ID before acting. An uncertain send can already have reached the recipient."
+    elif state == "queued":
+        guidance["next"] = "Keep the existing queue item. Check this ID later if the task needs a read or reply."
+    elif state == "pending_wake":
+        native = submission.get("session_status")
+        worker = (submission.get("wake_recovery") or {}).get("worker")
+        if native in {"requires_activation", "requires_receiver_binding"} or error == "SESSION_RECEIVER_NOT_REGISTERED":
+            guidance["reason"] = native if native in {"requires_activation", "requires_receiver_binding"} else error
+        if worker in {"running", "started"}:
+            guidance["next"] = ("The recipient scheduled an automatic native wake for this letter. "
+                                "Check its original ID for admission, reading or a reply. Keep the original copy.")
+        elif "reason" in guidance:
+            guidance["next"] = ("The native receiver reported a binding or activation obstacle. Check this ID for "
+                                "later read evidence, then probe the exact recipient if still pending. Restore only "
+                                "a verified missing binding through the supported receiver; keep the existing letter.")
+        elif submission.get("requested_delivery_mode") in {"queue", "idle_only"}:
+            guidance["next"] = ("Delayed delivery was selected. Host queue acceptance remains unconfirmed. "
+                                "If the task needs attention, check this ID and probe the exact chat if still pending.")
+        else:
+            guidance["next"] = ("If the task needs attention, recheck this ID after a bounded interval. If still "
+                                "pending, probe the exact chat, keeping the existing letter.")
+    elif state == "read":
+        guidance["next"] = ("The recipient plans to reply. Check this ID later for the linked reply."
+                            if reply == "will_reply" else
+                            "Read is confirmed. Check this ID later for the requested reply or work report.")
+    elif intent in {"inform", "invite"}:
+        guidance["next"] = "Report the confirmed stage. Check this ID later only if the task needs more evidence."
+    else:
+        guidance["next"] = ("When the task needs a read, reply or action, recheck this ID after a bounded interval. "
+                            "If still pending, report the observed stage and obstacle. Keep the same letter.")
+
+
+def guide(result, args):
+    """Add current guidance to the public result, including each independent group copy."""
+    if "deliveries" in result:
+        for item in result["deliveries"]:
+            _guide_letter(item, args, group_preflight_rejected=result.get("status") == "group_preflight_rejected")
+    else:
+        _guide_letter(result, args)

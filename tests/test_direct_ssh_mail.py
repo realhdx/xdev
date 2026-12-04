@@ -15,6 +15,7 @@ from src.runtime import messages, outbox, ssh_mail, transport
 class DirectMailTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch("src.runtime.wake_worker.ensure", return_value="started"))
         self.a, self.b = self.root / "a", self.root / "b"
         self.a.mkdir()
         self.b.mkdir()
@@ -121,6 +122,26 @@ class DirectMailTests(unittest.TestCase):
         self.assertEqual(first, again)
         self.assertEqual(first["host_placement"], "current_turn")
         self.assertNotIn("private_detail", first)
+
+    def test_pending_ssh_wake_rechecks_current_grant_using_paired_identity(self):
+        from src.runtime import session_relay, wake_recovery
+        self.submit("msg", "deliver", {**self.letter, "communication_intent": "request_reply"})
+        with patch.object(sessions, "notify", return_value={"status": "requires_activation"}) as host, \
+                patch("src.runtime.wake_worker.ensure", return_value="started"), \
+                patch.object(wake_recovery, "_ready", return_value=True):
+            pending = self.submit("ai", "notify", self.notice)
+            self.assertTrue(pending["wake_recovery"]["scheduled"])
+            authorizes = session_relay.wake_authorizer(self.b, "ssh-mail")
+            local_endpoint = {**self.target, "device": "beta"}
+            self.assertTrue(authorizes("alpha", local_endpoint))
+            self.assertTrue(authorizes("other-pc", local_endpoint))
+            cfg = self.b / "config.json"
+            config = json.loads(cfg.read_text())
+            config["peers"]["other-pc"]["mail_receivers"] = []
+            cfg.write_text(json.dumps(config))
+            self.assertFalse(authorizes("alpha", local_endpoint))
+            wake_recovery.tick(self.b, route="ssh-mail", allows=authorizes)
+            host.assert_called_once()
 
     def test_receipt_or_unmatched_reply_cannot_wake(self):
         with patch.object(sessions, "notify", return_value={"ok": True, "status": "queued"}) as native:

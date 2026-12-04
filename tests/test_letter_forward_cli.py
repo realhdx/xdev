@@ -308,6 +308,10 @@ class ForwardThroughCli(unittest.TestCase):
         self.assertEqual(self.addressed(C, "C 答复全体"), [])
 
     def test_group_member_can_read_after_activation_without_another_copy_or_wake(self):
+        from src.runtime import wake_recovery, wake_worker
+
+        # Run the recipient's scheduled worker turn deterministically after the addressed read.
+        scheduled = self.enterContext(patch.object(wake_worker, "ensure", return_value="started"))
         self.original()
         attempts = Counter()
         accepted = self.admitted.return_value
@@ -326,6 +330,9 @@ class ForwardThroughCli(unittest.TestCase):
         self.assertEqual(statuses[C["session"]]["delivery"]["state"], "accepted")
         self.assertEqual(statuses[D["session"]]["delivery"]["state"], "pending_wake")
         self.assertEqual(statuses[D["session"]]["session_status"], "requires_activation")
+        recipient_root = self.roots[D["device"]]
+        scheduled.assert_any_call(recipient_root)
+        self.assertIsNotNone(wake_recovery.next_due(recipient_root))
         second = self.ok(B, *options)
         self.assertEqual(second["id"], first["id"])
         self.assertEqual(second["status"], "group_submitted")
@@ -333,6 +340,10 @@ class ForwardThroughCli(unittest.TestCase):
         self.assertTrue(all(item["previously_accepted"] for item in retried.values()))
         self.assertEqual(retried[D["session"]]["id"], statuses[D["session"]]["id"])
         self.ok(D, "read", statuses[D["session"]]["id"])
+        handled = wake_recovery.tick(recipient_root, route="local")
+        self.assertEqual([(item["id"], item["status"]) for item in handled["items"]],
+                         [(statuses[D["session"]]["id"], "already_read")])
+        self.assertIsNone(wake_recovery.next_due(recipient_root))
         third = self.ok(B, *options)
         self.assertEqual(third["status"], "group_delivered")
         self.assertEqual({i["session"]: i["delivery"]["state"] for i in third["deliveries"]},
@@ -355,6 +366,55 @@ class ForwardThroughCli(unittest.TestCase):
         self.assertEqual(middle["sender_endpoint"], B)
         self.assertEqual(middle["letter_attachment"]["original"]["sender_endpoint"], A)
         self.assertEqual(middle["letter_attachment"]["original"]["text"], ORIGINAL)
+
+    def test_group_mode_rejection_checks_only_blocked_chats_and_submits_nothing(self):
+        queue_only = [{**actor, "client": "antigravity"} for actor in (A, D)]
+        args = ["send", *target(B), *also(queue_only[0]), *also(queue_only[1]), "--text", NOTE]
+        declined = self.call(A, *args)
+        self.assertFalse(declined["ok"])
+        self.assertEqual(declined["status"], "group_preflight_rejected")
+        self.assertEqual((declined["recipient_count"], declined["submitted_this_attempt"]), (3, 0))
+        self.assertEqual(declined["inbox_status"], "not_attempted")
+        self.assertEqual(declined["follow_up"]["reuse_id"], declined["id"])
+        blocked = declined["deliveries"]
+        self.assertEqual([row["recipient_identity"] for row in blocked], queue_only)
+        with patch.object(sessions, "discover", return_value={"status": "not_available"}):
+            for row in blocked:
+                self.assertEqual(row["error_code"], "DELIVERY_MODE_UNSUPPORTED")
+                self.assertEqual(row["inbox_status"], "not_attempted")
+                self.assertNotIn("reuse_id", row["follow_up"])
+                probe = row["follow_up"]["check_receiver_args"]
+                self.assertEqual(probe, ["msg", "preflight", *target(row["recipient_identity"])])
+                self.ok(A, *probe[1:])
+        self.assertEqual(self.addressed(B, NOTE), [])
+        self.admitted.assert_not_called()
+
+        self.admitted.return_value = {"ok": True, "status": "queued"}
+        submitted = self.ok(A, *args, "--queue")
+        self.assertEqual(submitted["id"], declined["id"])
+        self.assertEqual(len(submitted["deliveries"]), 3)
+        self.assertTrue(all(row["requested_delivery_mode"] == "queue" for row in submitted["deliveries"]))
+        self.assertTrue(all(row["delivery_receipt"] == {"scope": "next_turn"} for row in submitted["deliveries"]))
+        copies = {row["id"]: row for row in submitted["deliveries"]}
+        for row in blocked:
+            self.assertEqual(copies[row["id"]]["recipient_identity"], row["recipient_identity"])
+        self.assertEqual(len(self.addressed(B, NOTE)), 1)
+        self.assertEqual(self.admitted.call_count, 3)
+
+    def test_unsupported_explicit_steer_and_report_route_fail_before_group_submission(self):
+        with patch("src.runtime.mail_routes.candidates", return_value=("github",)):
+            for receiver, flag, reason in [(D, "--steer", "DELIVERY_MODE_UNSUPPORTED"),
+                                           (C, "--delivery-report", "DELIVERY_REPORT_ROUTE_UNAVAILABLE")]:
+                with self.subTest(flag=flag):
+                    declined = self.call(A, "send", *target(B), *also(receiver), "--text", NOTE,
+                                         "--id", "static-check", flag)
+                    self.assertEqual(declined["id"], "static-check")
+                    self.assertEqual(declined["submitted_this_attempt"], 0)
+                    self.assertEqual(len(declined["deliveries"]), 1)
+                    item = declined["deliveries"][0]
+                    self.assertEqual((item["recipient_identity"], item["error_code"]), (receiver, reason))
+        self.admitted.assert_not_called()
+        self.assertEqual(self.addressed(B, NOTE), [])
 
     def test_group_preserves_individual_preflight_and_locks_intent(self):
         def inspect(root, author, receiver, route, **options):

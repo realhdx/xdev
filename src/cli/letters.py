@@ -9,6 +9,7 @@ from src.adapters import sessions
 from src.adapters.delivery_contract import select_delivery
 from src.runtime import mail_contact, messages, outbox, transport
 from src.runtime.correspondence import address_key, normalize_group, stable_id, batch_state, device_key, plan_group
+from src.runtime.delivery_status import summarize
 from src.runtime.letter_attachment import make_attachment
 from src.runtime.subjects import normalize_subject, preview_subject
 
@@ -204,6 +205,7 @@ def deliver(root, args):
     if not targets:
         return _send(root, args, attachment=attachment)
     deliveries = []
+    blocked = []
     for key, endpoint in targets.items():
         single = copy(args)
         single.to, single.client, single.session = endpoint["device"], endpoint["client"], endpoint["session"]
@@ -214,17 +216,48 @@ def deliver(root, args):
         if len(targets) > 1:
             single.id = stable_id("copy", author_key, args.id, key)
         # Check every address and mode before any group member is notified.
-        sessions.validate(single.client, single.session, single.steer, single.idle_only, single.codex_home, single.claude_home)
         mode = select_delivery(sessions.descriptor(single.client), single.steer, single.queue, single.idle_only)
+        issue = None
+        try:
+            sessions.validate(single.client, single.session, single.steer, single.idle_only, single.codex_home, single.claude_home)
+        except ValueError:
+            if len(targets) == 1:
+                raise
+            # Preserve ordinary address validation. A valid address can still reject an explicit native flag.
+            sessions.validate(single.client, single.session, False, False, single.codex_home, single.claude_home)
+            mode = "unsupported_requires_binding"
         if len(targets) > 1 and mode == "unsupported_requires_binding":
-            raise ValueError("A named recipient has no supported immediate route: " + single.client + " " + single.session)
-        if args.delivery_report:
+            issue = ("requires_receiver_binding", "DELIVERY_MODE_UNSUPPORTED",
+                     "The receiver does not support the requested delivery mode.")
+        elif args.delivery_report:
             from src.runtime import mail_routes
             from src.runtime.device_names import REPORT_CARRIERS
-            selected = mail_routes.candidates(root, single.to, args.transport, delivery_report=True)
-            if single.to == origin or not all(carrier in REPORT_CARRIERS for carrier in selected):
-                raise ValueError("A delivery report requires a paired report carrier for every selected recipient")
+            try:
+                selected = mail_routes.candidates(root, single.to, args.transport, delivery_report=True)
+                if single.to == origin or not all(carrier in REPORT_CARRIERS for carrier in selected):
+                    raise ValueError("A delivery report requires a paired report carrier for every selected recipient")
+            except ValueError as exc:
+                if len(targets) == 1:
+                    raise
+                issue = ("report_route_unavailable", "DELIVERY_REPORT_ROUTE_UNAVAILABLE", str(exc))
+        if issue:
+            status, code, reason = issue
+            item = {"ok": False, "id": single.id, "host": single.to, "client": single.client,
+                    "session": single.session, "recipient_identity": messages.normalize_participant(endpoint),
+                    "status": status, "error_code": code, "error_message": reason,
+                    "inbox_status": "not_attempted", "session_status": "not_attempted"}
+            item["delivery"] = summarize(item)
+            blocked.append(item)
+            continue
         deliveries.append(single)
+
+    if blocked:
+        return {"ok": False, "status": "group_preflight_rejected", "id": args.id,
+                "recipient_count": len(targets), "submitted_this_attempt": 0, "inbox_status": "not_attempted",
+                "error_message": "No group copy was submitted by this attempt. See the preflight failure for each listed recipient.",
+                "follow_up": {"reuse_id": args.id,
+                              "next": "After resolving the listed issues, retry the group with this group ID."},
+                "group": group, "deliveries": blocked, "sender_endpoint": actor}
 
     def send_one(single):
         try:
@@ -240,7 +273,8 @@ def deliver(root, args):
     fields = ("id", "host", "client", "session", "ok", "status", "transport", "route_attempts", "inbox_status", "session_status",
               "current_turn_accepted", "return_session_status", "return_address_known", "bidirectional_ready",
               "return_error_code", "return_next_action", "error_code", "error_message", "session_accepted",
-              "communication_intent", "intent_delivery", "delivery", "submission_status")
+              "communication_intent", "intent_delivery", "delivery", "submission_status", "recipient_identity",
+              "requested_delivery_mode", "scope")
     fingerprint = stable_id("plan", plan_group(group, root), args.text, args.subject, args.kind, link, (attachment or {}).get("sha256"),
                             device_key(args.return_host, root), args.return_client, args.return_session, args.return_codex_home,
                             args.return_claude_home, args.return_queue, args.one_way, args.steer, args.queue, args.idle_only)
@@ -272,6 +306,8 @@ def deliver(root, args):
                     **saved, "previously_accepted": True}
         raw = send_one(single)
         result = {k: raw[k] for k in fields if k in raw}
+        if "delivery_receipt" in raw:
+            result["delivery_receipt"] = {"scope": raw["delivery_receipt"]["scope"]}
         result["preflight"] = _batch_preflight(raw.get("preflight"))
         result.setdefault("communication_intent", args.intent)
         result.setdefault("intent_delivery", "unspecified" if args.intent is None else "unverified")

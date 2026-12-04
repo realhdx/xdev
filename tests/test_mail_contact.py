@@ -117,6 +117,9 @@ class ContactTests(unittest.TestCase):
         self.assertEqual(sent["inbox_status"], "received", sent)
         self.assertEqual(sent["intent_delivery"], "recipient_copy_confirmed")
         self.assertEqual(sent["session_status"], "unknown")
+        self.assertEqual(sent["follow_up"]["status_args"],
+                         ["msg", "status", "fresh", "--as-client", "writer", "--as-session", "one"])
+        self.assertIn(session, sent["follow_up"]["check_receiver_args"])
         read = self.call(self.a, "read", "fresh", "--as-client", "dsh", "--as-session", session)
         self.assertEqual(read["message"]["communication_intent"], "request_action")
         with caller_context.bind(None):
@@ -129,6 +132,8 @@ class ContactTests(unittest.TestCase):
         status = self.call(self.a, "status", "fresh", "--as-client", "writer", "--as-session", "one")
         self.assertEqual(status["dispatch"]["intent"], "request_action")
         self.assertEqual(status["next_options"], ["no_further_wait_needed"])
+        self.assertEqual(status["follow_up"]["recipient_report"], {"reply_intent": "no_reply"})
+        self.assertNotIn("status_args", status["follow_up"])
         self.assertIsNone(status["recipient_observation"]["work_state"])
 
     def test_normal_send_read_report_status_and_reply_do_not_confuse_silence_with_refusal(self):

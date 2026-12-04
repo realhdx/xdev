@@ -178,14 +178,40 @@ def _lookup_task(name: str) -> str:
 
 
 def _launch(base: Path, job_id: str) -> None:
-    name = _task_name(base, job_id)
-    arguments = subprocess.list2cmdline(
-        [str(Path(__file__).resolve()), "_worker", str(base), job_id]
-    )
+    launch_user_worker(_task_name(base, job_id), base,
+                       [str(Path(__file__).resolve()), "_worker", str(base), job_id])
+
+
+def launch_user_worker(name: str, base: Path, argv: list[str], *, reusable: bool = False,
+                       resume_at_logon: bool = False) -> None:
+    """Run a local Python worker under the signed-in user's limited Task Scheduler token."""
+    arguments = subprocess.list2cmdline(argv)
     # pythonw.exe avoids opening a console in the signed-in user's desktop.
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     if not pythonw.is_file():
         raise RuntimeError("The Windows Python runtime has no pythonw.exe")
+    if reusable:
+        # Use the Scheduler service directly for a latency-sensitive delivery. Launching its
+        # PowerShell CIM providers on every letter can take longer than the SSH call itself.
+        logon = "$trigger=$def.Triggers.Create(9); $trigger.UserId=$sid; " if resume_at_logon else ""
+        _scheduler(
+            f"$name={_ps_literal(name)}; $exe={_ps_literal(pythonw)}; $argv={_ps_literal(arguments)}; "
+            f"$cwd={_ps_literal(base)}; "
+            "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
+            "$service=New-Object -ComObject Schedule.Service; $service.Connect(); $folder=$service.GetFolder('\\'); "
+            "try { $task=$folder.GetTask($name) } catch { if ($_.Exception.HResult -ne -2147024894) { throw }; $task=$null }; "
+            f"if (!$task -or $task.Definition.Triggers.Count -ne {int(resume_at_logon)} -or $task.Definition.Actions.Count -ne 1 -or "
+            "$task.Definition.Actions.Item(1).Arguments -cne $argv -or $task.Definition.Actions.Item(1).Path -ine $exe) { "
+            "$def=$service.NewTask(0); $def.Principal.UserId=$sid; $def.Principal.LogonType=3; $def.Principal.RunLevel=0; "
+            "$def.Settings.DisallowStartIfOnBatteries=$false; $def.Settings.StopIfGoingOnBatteries=$false; "
+            "$def.Settings.ExecutionTimeLimit='PT0S'; $def.Settings.MultipleInstances=1; "
+            f"{logon}"
+            "$action=$def.Actions.Create(0); $action.Path=$exe; $action.Arguments=$argv; $action.WorkingDirectory=$cwd; "
+            "$acl='D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')'; "
+            "$task=$folder.RegisterTaskDefinition($name,$def,6,$sid,$null,3,$acl) }; "
+            "$null=$task.Run($null)"
+        )
+        return
     _scheduler(
         f"$name={_ps_literal(name)}; "
         "$task=Get-ScheduledTask -TaskName $name -TaskPath '\\' -ErrorAction SilentlyContinue; "

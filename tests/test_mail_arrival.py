@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from src.adapters.mail_arrival import Subscription
-from src.runtime import github_mail, messages, outbox
+from src.runtime import github_mail, messages, outbox, wake_recovery
 
 
 class MailArrival(unittest.TestCase):
@@ -198,6 +198,132 @@ class MailArrival(unittest.TestCase):
             rows = list(pool.map(check, (one, two)))
         self.assertEqual([r["inbox_seq"] for group in rows for r in group], [seq])
         self.dispatch.assert_called_once()
+
+    def pending_native(self, identifier):
+        self.accept(identifier)
+        notice = {"id": identifier, "client": "reviewer", "session": "review-a"}
+        result = wake_recovery.remember(self.root, notice, {"status": "requires_activation"},
+                                        route="relay", peer="alpha")
+        self.assertTrue(result["scheduled"])
+        return lambda: wake_recovery.recover(self.root, identifier, route="relay", peer="alpha", allows=lambda *_: True)
+
+    def test_native_recovery_and_github_callback_share_the_original_letter(self):
+        native_ack = {"ok": True, "status": "admitted", "host_placement": "current_turn",
+                      "admission_evidence": "portable_host_ack"}
+        for first in ("github", "native"):
+            with self.subTest(first=first):
+                sub = self.sub()
+                recover = self.pending_native("common-" + first)
+                callback = Mock(return_value="accepted")
+                with patch.object(wake_recovery, "_ready", return_value=True), \
+                        patch.object(wake_recovery.sessions, "notify", return_value=native_ack) as native:
+                    if first == "github":
+                        self.assertEqual(sub.poll(callback)[0]["status"], "accepted")
+                        self.assertEqual(recover()["status"], "wake_accepted")
+                    else:
+                        self.assertEqual(recover()["status"], "wake_accepted")
+                        self.assertEqual(sub.poll(callback)[0]["status"], "suppressed")
+                    self.assertEqual(callback.call_count + native.call_count, 1)
+
+    def test_other_route_waits_for_definite_refusal_but_never_replays_unknown(self):
+        for first_outcome in ("not_submitted", "unknown", "accepted"):
+            with self.subTest(first_outcome=first_outcome):
+                sub = self.sub()
+                mid = "overlap-" + first_outcome
+                recover = self.pending_native(mid)
+                started, finish = threading.Event(), threading.Event()
+
+                def callback(*unused):
+                    started.set()
+                    self.assertTrue(finish.wait(10))
+                    return first_outcome
+
+                with ThreadPoolExecutor(1) as pool, patch.object(wake_recovery, "_ready", return_value=True), \
+                        patch.object(wake_recovery.sessions, "notify", return_value={"status": "unknown"}) as native:
+                    worker = pool.submit(sub.poll, callback)
+                    try:
+                        self.assertTrue(started.wait(10))
+                        self.assertTrue(recover()["scheduled"])
+                        native.assert_not_called()
+                    finally:
+                        finish.set()
+                    self.assertIn(first_outcome, [r["status"] for r in worker.result(timeout=10)])
+                    with patch.object(wake_recovery, "_now", return_value=wake_recovery.next_due(self.root) + 1):
+                        recover()
+                    self.assertEqual(native.call_count, int(first_outcome == "not_submitted"))
+
+    def test_first_native_notice_waits_for_github_refusal_then_wakes_after_unsubscribe(self):
+        from src.cli import main
+        mid = "first-arrival-while-github-dispatches"
+        sub = self.sub()
+        self.accept(mid, communication_intent="request_action")
+        entered, finish = threading.Event(), threading.Event()
+        def decline(*unused):
+            entered.set()
+            self.assertTrue(finish.wait(10))
+            return "not_submitted"
+        notice = {"id": mid, "session": self.target["session"], "client": self.target["client"]}
+        response = {"ok": True, "status": "admitted", "admission_evidence": "portable_host_ack",
+                    "host_placement": "current_turn"}
+        with ThreadPoolExecutor(1) as pool, patch.object(wake_recovery, "_ready", return_value=True), \
+                patch.object(wake_recovery.sessions, "notify", return_value=response) as native, \
+                patch("src.runtime.wake_worker.ensure", return_value="started") as scheduled:
+            github = pool.submit(sub.poll, decline)
+            try:
+                self.assertTrue(entered.wait(10))
+                result = main._request(self.root, "ai", "notify", notice)
+                self.assertTrue(result["wake_recovery"]["scheduled"])
+                scheduled.assert_called_once_with(self.root)
+                native.assert_not_called()
+            finally:
+                finish.set()
+            self.assertEqual(github.result(timeout=10)[0]["status"], "not_submitted")
+            sub.disable()
+            result = wake_recovery.tick(self.root, route="local")
+            self.assertEqual(result["items"][0]["status"], "wake_accepted")
+            self.assertEqual(native.call_args.args[1]["id"], mid)
+            self.assertEqual(wake_recovery.tick(self.root, route="local")["processed"], 0)
+            native.assert_called_once()
+
+    def test_native_in_flight_then_definite_refusal_releases_the_github_callback(self):
+        sub = self.sub()
+        recover = self.pending_native("contention-native-first")
+        entered, finish = threading.Event(), threading.Event()
+        def native(*unused):
+            entered.set()
+            self.assertTrue(finish.wait(10))
+            return {"ok": False, "status": "requires_activation"}
+        with ThreadPoolExecutor(1) as pool, patch.object(wake_recovery, "_ready", return_value=True), \
+                patch.object(wake_recovery.sessions, "notify", side_effect=native):
+            worker = pool.submit(recover)
+            try:
+                self.assertTrue(entered.wait(10))
+                self.assertEqual(sub.poll(self.dispatch)[0]["status"], "waiting_for_other_route")
+                self.dispatch.assert_not_called()
+            finally:
+                finish.set()
+            self.assertTrue(worker.result(timeout=10)["scheduled"])
+        with patch("src.adapters.mail_arrival.time.time", return_value=datetime.now(timezone.utc).timestamp() + 10):
+            self.assertEqual(sub.poll(self.dispatch)[0]["status"], "accepted")
+        self.dispatch.assert_called_once()
+
+    def test_legacy_host_uncertain_or_accepted_and_concurrent_revocation(self):
+        sub = self.sub()
+        seq = self.accept("legacy-unknown")
+        sub._scan(10)
+        with closing(sqlite3.connect(sub.path)) as db, db:
+            db.execute("UPDATE host_arrivals SET state='unknown' WHERE seq=?", (seq,))
+        self.assertEqual(wake_recovery.reserve_admission(self.root, "legacy-unknown"), (None, "unknown"))
+        self.accept("disabled-during-claim")
+        reserve = wake_recovery.reserve_admission
+        def revoke(*args, **kwargs):
+            token = reserve(*args, **kwargs)
+            sub.disable()
+            return token
+        with patch.object(wake_recovery, "reserve_admission", side_effect=revoke):
+            self.assertEqual(sub.poll(self.dispatch)[0]["status"], "suppressed")
+        self.dispatch.assert_not_called()
+        self.assertIsNotNone(reserve(self.root, "disabled-during-claim")[0])
 
     def test_known_not_submitted_is_retried_unknown_is_not(self):
         sub = self.sub()

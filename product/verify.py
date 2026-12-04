@@ -122,6 +122,8 @@ def runtime_filenames(version="1.0.0"):
                       "src/runtime/github_capacity.py"})
     if version_components(version) >= (1, 1, 1):
         files.add("src/runtime/delivery_status.py")
+    if version_components(version) >= (1, 1, 2):
+        files.update({"src/runtime/wake_recovery.py", "src/runtime/wake_worker.py"})
     return files
 
 

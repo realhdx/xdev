@@ -54,7 +54,11 @@ Python hosts can run `Subscription(root, peer=peer, client=client, session=sessi
 
 重新连接时，插件接续同一聊天的订阅；默认仅提醒最近 15 分钟内入箱的未读信。更早的信仍可查收。移除插件时，可从 Python 宿主调用 `sub.disable()` 注销。宿主返回“接纳”只表示原聊天已接收通知。已读和关联回复各有独立记录。
 
+宿主明确返回“尚未提交”时，订阅会在提醒窗口内用同一编号自动重试。双方升级后，发信方可运行 `xdev msg status 原信编号` 查看原聊天是否已接纳提醒。
+
 On reconnection, the same chat resumes its subscription. The default wake window is 15 minutes from local receipt. Older mail remains available. Python hosts can call `sub.disable()` on uninstall. Host admission, explicit reading and a linked reply have separate records.
+
+If the host confirms it did not submit the notice, the subscription retries with the same notice ID within the wake window. Once both ends are updated, the sender can use `xdev msg status LETTER_ID` to check whether the original chat admitted the notice.
 
 ```text
 xdev msg host-events --peer beta --client reviewer --session review-3

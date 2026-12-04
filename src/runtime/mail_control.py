@@ -8,7 +8,7 @@ import re
 import sqlite3
 import time
 
-from src.runtime import messages, session_relay, transport
+from src.runtime import mail_lifecycle, messages, session_relay, transport
 
 
 MAGIC = b"xdev-mc1\0"
@@ -148,7 +148,9 @@ def submit(root, peer, payload):
         old = db.execute("SELECT request,created,result,expires FROM requests WHERE scope=? ORDER BY created DESC,rowid DESC LIMIT 1",
                          (scope,)).fetchone()
         window = 120 if data["op"] == "preflight" else 60
-        if old and (data["op"] not in {"preflight", "status"} or now - old[1] < window or "operation_id" in data):
+        pinned_operation = "operation_id" in data and not (
+            data["op"] == "status" and data["operation_id"] == mail_lifecycle.HOST_PLACEMENT_QUERY)
+        if old and (data["op"] not in {"preflight", "status"} or now - old[1] < window or pinned_operation):
             rid = old[0]
             epoch = old[1]
             finished = old[2] is not None
@@ -249,13 +251,14 @@ def checked_result(result, letter_id):
     else:
         fields = {"id", "scope", "received_at", "read_at", "read_scope", "withdrawn_at", "replacement_id", "version",
                   "work_state", "work_at", "communication_intent", "reply_intent", "reply_intent_at",
-                  "reason", "revisions", "revision_of", "more_revisions"}
+                  "reason", "revisions", "revision_of", "more_revisions", "host_placement"}
         if result.keys() - (common | fields) or result.get("id") != letter_id or "status" not in result:
             raise ValueError("Unmatched lifecycle response")
         from src.runtime import mail_lifecycle
         fields_are_scalars(result,strings=("reason","replacement_id"),integers=("version",),flags=("more_revisions",),
             times=("received_at","read_at","withdrawn_at","work_at","reply_intent_at"),
-            enums={"scope":{"recipient_mailbox"}, "work_state":mail_lifecycle.WORK,"reply_intent":mail_lifecycle.INTENT,
+            enums={"scope":{"recipient_mailbox"}, "host_placement":{"original_session","current_turn","next_turn"},
+                   "work_state":mail_lifecycle.WORK,"reply_intent":mail_lifecycle.INTENT,
                    "read_scope":{"session","device"},"communication_intent":{"inform","invite","request_reply","request_action"}})
         links = result.get("revisions", [])
         if not isinstance(links,list) or len(links)>20 or any(not isinstance(link,dict) or set(link) != {"revision","operation","at"} for link in links):

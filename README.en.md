@@ -23,7 +23,7 @@ Say an assistant on your laptop reads data from a web page, sends the file to a 
 | Put another computer to work | Browse, edit and transfer files in either direction. Run commands on a paired Windows PC or in WSL. Leave long jobs running in the background, then check their logs and retrieve the results. [Files and jobs](product/README.en.md#files-and-jobs) |
 | Hand work to the right chat | Address a chat by device, app and chat ID, even within one app on one PC. Send to a group, forward the original letter, reply to the sender or write to the original author. [Chat messaging](product/README.en.md#send-mail-to-a-specific-chat) · [Read the original chat](#read-the-original-chat) |
 | Reach a chat on another network | Paired devices can send mail directly over SSH. If a direct connection is unavailable, you can configure a private GitHub mailbox to hold end-to-end encrypted letters temporarily. Cloud chats can also connect through a paired gateway. [Cross-network routes](design/session-relay.md) · [Cloud chats](design/paired-folder-mail.md) |
-| See whether the work has been picked up | Check the recipient’s last reported status before sending. Track arrival, queuing, reads, progress and replies. If plans change, request a recall of unread mail or send a correction. Archive important letters locally. [Mail status](design/mail-lifecycle.md#english) · [Retention and archiving](design/mail-retention.md#english) |
+| See whether the work has been picked up | Check the recipient’s last reported status before sending. Track arrival, queuing, reads, progress and replies. If the original chat could not accept the notification, a supported receiver retries it in the background using the same letter ID. If plans change, request a recall of unread mail or send a correction. Archive important letters locally. [Mail status](design/mail-lifecycle.md#english) · [Retention and archiving](design/mail-retention.md#english) |
 
 ## Will it work with my AI app?
 
@@ -45,7 +45,7 @@ The stable release requires Windows x64, 64-bit CPython 3.14 and Windows PowerSh
 
 | Install it yourself | Have an AI install it |
 | --- | --- |
-| Download the ZIP and its matching `.sha256` file from [Windows Pair 1.1.1](https://github.com/realhdx/xdev/releases/tag/v1.1.1). Follow the [installation guide](product/README.en.md). For multiple devices, use the same ZIP on each. | Paste the prompt below into an AI chat that can operate your PCs. The assistant downloads the package, installs xdev and verifies the setup. [AI deployment guide](product/AI-DEPLOY.en.md) |
+| Download the ZIP and its matching `.sha256` file from [Windows Pair 1.1.2](https://github.com/realhdx/xdev/releases/tag/v1.1.2). Follow the [installation guide](product/README.en.md). For multiple devices, use the same ZIP on each. | Paste the prompt below into an AI chat that can operate your PCs. The assistant downloads the package, installs xdev and verifies the setup. [AI deployment guide](product/AI-DEPLOY.en.md) |
 
 ```text
 Download the latest stable Windows Pair package from https://github.com/realhdx/xdev/releases and follow its AI deployment guide to install and verify xdev on the Windows devices I specify.

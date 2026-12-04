@@ -43,7 +43,7 @@ export function callMailbox(config, request, signal) {
 export function definition(ctx, config, dispatch = callMailbox) {
   return {
     name: toolName,
-    description: '自动识别本次调用的 DeepSeek 会话。whoami 查地址，inbox 收信，read 按 ID 确认，reply 回信，forward 转寄或摘引原信。--subject 设置或查询短题，回信和转寄默认沿用原题。send 可指定设备、客户端和会话，--also 可抄送。参数按 xdev msg 的 CLI 参数逐项传入。',
+    description: '联络、唤醒同机或跨设备的指定 AI 聊天，或请它接手工作。自动识别本次调用的 DeepSeek 会话。首次联系或状态不明，用 preflight 核对目标设备、客户端和会话。send 发信，status 按原信 ID 查投递、原聊天已读和关联答复。pending_wake 仅证实入箱；需要交接时继续检查该目标已授权的原生接收器。知会可止于入箱。whoami 查本会话地址，inbox 收信，read 登记已读，reply 沿原信回信，forward 转寄或摘引。--subject 设置短题，--also 抄送。CLI 参数逐项传入。',
     parameters: { type: 'object', required: ['action', 'arguments'], additionalProperties: false,
       properties: { action: { type: 'string', enum: actions }, arguments: { type: 'array', items: {type: 'string'} } } },
     output: { schema: {type: 'object', additionalProperties: true},

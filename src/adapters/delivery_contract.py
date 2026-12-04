@@ -156,6 +156,13 @@ def acceptance(result, requestedmode, descriptor=None):
         answer.update(scope="next_turn", next_turn=True,
                       evidence={"ok": True, "status": result["status"]})
         return answer
+    if result.get("status") == "already_accepted_by_host" and result.get("admission_evidence") == "original_letter_ledger":
+        scope = result.get("host_placement")
+        if scope in {"original_session", "next_turn", "current_turn"}:
+            answer.update(scope=scope, evidence={key: result[key] for key in
+                          ("ok", "status", "host_placement", "admission_evidence")})
+            answer[scope] = True
+        return answer
     surface = result.get("status") == "input_surface_accepted"
     matches = {}
     for rule in _rules(descriptor):

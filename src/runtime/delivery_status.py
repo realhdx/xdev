@@ -5,10 +5,13 @@ def summarize(submission, *, report=None, observation=None, linked_reply=None, a
     status = submission.get("status")
     facts = set()
     observed = observation or {}
+    placements = {(submission.get("delivery_receipt") or {}).get("scope")}
     if (identifier and observed.get("id") == identifier and observed.get("ok") is True
             and observed.get("scope") == "recipient_mailbox"):
         if observed.get("received_at"):
             facts.add("recipient_mailbox")
+            if observed.get("host_placement") in {"original_session", "current_turn", "next_turn"}:
+                placements.add(observed["host_placement"])
         if observed.get("read_at") and observed.get("read_scope") == "session":
             facts.add("recipient_read")
         if observed.get("read_at") and observed.get("read_scope") == "device":
@@ -17,8 +20,6 @@ def summarize(submission, *, report=None, observation=None, linked_reply=None, a
             facts.add("recipient_withdrawal")
     if identifier and linked_reply and linked_reply.get("reply_to") == identifier:
         facts.add("linked_reply")
-    placement = (submission.get("delivery_receipt") or {}).get("scope")
-    placements = {placement}
     if identifier and report and report.get("message_id") == identifier and report.get("inbox_status") == "received":
         facts.add("carrier_report")
         placements.add(report.get("placement"))

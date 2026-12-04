@@ -82,6 +82,30 @@ def receiver_allowed(root, policy, recipient):
     return any(messages.matches_participant(route, address, exact=True, root=root) for address in addresses)
 
 
+def wake_authorizer(root, route):
+    """Return a live check of the original carrier's grants for a deferred local attempt."""
+    if route not in {"ssh-mail", "relay", "sqs"}:
+        raise ValueError("Unsupported authenticated wake route")
+
+    def allows(peer, endpoint):
+        try:
+            with transport.routing_snapshot(root):
+                if route == "ssh-mail":
+                    from src.runtime import ssh_mail
+                    return ssh_mail._allows(root, transport.resolve(root, peer), endpoint)
+                name = "session_relay" if route == "relay" else "managed_queue"
+                section = transport.config(root).get(name)
+                if not isinstance(section, dict) or not section.get("peers"):
+                    return False
+                current = PairedMailPeers(root, section["peers"], require_encryption=route == "sqs")
+                token = current.devices.identity_key(peer)
+                return token in current.peers and current.allows(token, endpoint)
+        except (KeyError, TypeError, ValueError, OSError):
+            return False
+
+    return allows
+
+
 class PairedMailPeers:
     """Local peer keys and address grants shared by authenticated mail carriers."""
 
@@ -201,7 +225,7 @@ def open_sealed_mail(pair_key, sender, recipient, wire, *, context=b""):
         raise ValueError("Encrypted xdev mail authentication failed") from exc
 
 
-def _validate(root, envelope, notice):
+def _validate(root, envelope, notice, *, local_device_sender=False, selected_mode=None):
     # Validation uses the same versioned identities, callbacks and attachment
     # limits as local mail. No peer-supplied program or URL reaches a receiver.
     messages._envelope(envelope, root=root)
@@ -226,14 +250,14 @@ def _validate(root, envelope, notice):
     route = envelope["recipient_endpoint"]
     if notice["client"] != route["client"]:
         raise ValueError("Notice does not use the addressed receiver")
-    queue = route.get("delivery") == "queue"
+    queue = route.get("delivery") == "queue" if selected_mode is None else selected_mode == "queue"
     spec = sessions.descriptor(notice["client"])
     if "force_queue" in notice and (not spec.get("force_queue_option") or notice["force_queue"] != queue):
         raise ValueError("Queue selection disagrees with the addressed receiver")
     mode = delivery_contract.select_delivery(spec, modes[0], queue, modes[2])
     if mode == "unsupported_requires_binding":
         raise ValueError("The addressed receiver cannot admit the requested delivery mode")
-    if envelope.get("sender_endpoint") is None or envelope.get("kind") == "receipt":
+    if (envelope.get("sender_endpoint") is None and not local_device_sender) or envelope.get("kind") == "receipt":
         raise ValueError("Notification requires an addressed, substantive chat letter")
     sessions.validate(notice["client"], notice["session"], modes[0], modes[2],
                       target.get("codex_home"), target.get("claude_home"))
@@ -292,42 +316,151 @@ def _unpack(settings, topic, wire, *, context=b""):
     return sender, envelope, notice, frame.get("request_report", False)
 
 
-def _notify_once(root, notice, queue):
+def _prior_admission(placement):
+    return {"ok": True, "status": "already_accepted_by_host", "host_placement": placement,
+            "admission_evidence": "original_letter_ledger", "repeat_suppressed": True}
+
+
+class _AdmissionConflict(dict):
+    """A locally observed occupied gate. This caller has not invoked the host."""
+
+
+def _guarded_native(root, notice, mode, spec, *, source):
+    from src.runtime import wake_recovery
+    identifier = notice["id"]
+    token, state = wake_recovery.reserve_admission(root, identifier, source=source)
+    if token is None:
+        if state == "accepted":
+            placement = wake_recovery.observation(root, identifier).get("placement", "original_session")
+            return _prior_admission(placement)
+        result = {"ok": False, "status": "unknown", "outcome": "unknown", "repeat_suppressed": True}
+        return _AdmissionConflict(result, awaiting_native_result=True) if state == "reserved" else result
+    try:
+        native = sessions.notify(root, notice)
+        scope = delivery_contract.acceptance(native, mode, spec)["scope"]
+        final = wake_recovery.native_admission_state(native, mode, scope)
+    except Exception:
+        wake_recovery.finish_admission(root, identifier, token, "unknown")
+        raise
+    try:
+        wake_recovery.finish_admission(root, identifier, token, final, scope=scope)
+    except (OSError, sqlite3.Error):
+        # The committed reservation still blocks a duplicate. Return the host's actual response.
+        pass
+    return native
+
+
+def notify_local(root, notice, *, selected_mode=None):
+    """Keep legacy standalone notification behavior; coordinate all routes for an addressed letter."""
+    from src.runtime import ssh_mail
+    identifier = notice.get("id")
+    if not isinstance(identifier, str) or not identifier:
+        return sessions.notify(root, notice)
+    item = messages.handle(root, "wait", {"id": identifier, "timeout": 0}).get("message")
+    if (not item or item.get("envelope_version") != 2 or item.get("recipient_endpoint_source") != "envelope"
+            or not item.get("recipient_endpoint") or not item.get("recipient_identity")):
+        return sessions.notify(root, notice)
+    if item.get("withdrawn_at") or item.get("content_archived"):
+        return {"ok": False, "status": "recalled" if item.get("withdrawn_at") else "archived"}
+    if item.get("kind") == "receipt":
+        return {"ok": True, "status": "receipt_suppressed"}
+    envelope = {key: item[key] for key in ssh_mail._ENVELOPE_FIELDS if item.get(key) is not None}
+    _validate(root, envelope, notice, local_device_sender=True, selected_mode=selected_mode)
+    if not transport.directory(root).same(item["to"], transport.node(root)):
+        raise ValueError("Notification does not target this recipient device")
+    if item.get("read_at") and messages.matches_participant(
+            item.get("read_by_endpoint"), item["recipient_identity"], exact=True, root=root):
+        return {"ok": True, "status": "already_read"}
+    spec = sessions.descriptor(notice["client"])
+    original_mode = delivery_contract.select_delivery(spec, notice.get("steer", False),
+                         item["recipient_endpoint"].get("delivery") == "queue", notice.get("idle_only", False))
+    result = _guarded_native(root, notice, selected_mode or original_mode, spec, source="local")
+    if isinstance(result, _AdmissionConflict) and selected_mode == original_mode:
+        return {**result, "wake_recovery": _schedule_recovery(root, "local", None, notice, result)}
+    return result
+
+
+def _notify_once(root, notice, queue, *, route="relay"):
     # Reserve durably before calling a host. A crash after reservation can
     # leave an unknown outcome; redelivery must not start a second model turn.
+    from src.runtime import wake_recovery
+    spec = sessions.descriptor(notice["client"])
+    mode = delivery_contract.select_delivery(spec, notice.get("steer", False), queue, notice.get("idle_only", False))
     with closing(sqlite3.connect(root / "state" / "session-relay.sqlite3", timeout=10)) as db:
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS notices (id TEXT PRIMARY KEY, result TEXT NOT NULL)")
-            reservation = {"status": "unknown", "outcome": "unknown", "settle_until": time.time() + 120}
-            inserted = db.execute("INSERT OR IGNORE INTO notices VALUES (?, ?)", (
-                notice["id"], _json(reservation).decode("utf-8"))).rowcount
-        if not inserted:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT result FROM notices WHERE id=?", (notice["id"],)).fetchone()
-            earlier = json.loads(row[0])
+            earlier = json.loads(row[0]) if row else {}
+            attempted = earlier.pop("_routes", [])
             until = earlier.pop("settle_until", 0)
-            if until > time.time():
-                earlier["awaiting_native_result"] = True
-            return {**earlier, "repeat_suppressed": True}
+            rejected = earlier.pop("_not_submitted", False)
+            if row and (route in attempted or not rejected):
+                if rejected:
+                    placement = wake_recovery.observation(root, notice["id"]).get("placement")
+                    if placement:
+                        admitted = _prior_admission(placement)
+                        return {"status": admitted["status"], "repeat_suppressed": True,
+                                "delivery_receipt": delivery_contract.acceptance(admitted, mode, spec)}
+                if until > time.time():
+                    earlier["awaiting_native_result"] = True
+                return {**earlier, "repeat_suppressed": True}
+            reservation = {"status": "unknown", "outcome": "unknown", "settle_until": time.time() + 120,
+                           "_routes": [*attempted, route]}
+            db.execute("INSERT OR REPLACE INTO notices VALUES (?,?)", (notice["id"], _json(reservation).decode()))
         try:
-            spec = sessions.descriptor(notice["client"])
-            mode = delivery_contract.select_delivery(spec, notice.get("steer", False),
-                                                     queue, notice.get("idle_only", False))
             native_notice = dict(notice)
             if mode == "send_now" and spec.get("native_send_now_flag") == "steer":
                 native_notice["steer"] = True
             if mode == "queue" and spec.get("force_queue_option"):
                 native_notice["force_queue"] = True
-            native = sessions.notify(root, native_notice)
+            native = _guarded_native(root, native_notice, mode, spec, source="relay")
             receipt = delivery_contract.acceptance(native, mode, spec)
             result = {"status": native.get("status", "unknown"), "delivery_receipt": receipt}
+            if native.get("awaiting_native_result"):
+                with db:
+                    if row:
+                        db.execute("UPDATE notices SET result=? WHERE id=?", (row[0], notice["id"]))
+                    else:
+                        db.execute("DELETE FROM notices WHERE id=?", (notice["id"],))
+                conflict = {**result, "awaiting_native_result": True, "repeat_suppressed": True}
+                return _AdmissionConflict(conflict) if isinstance(native, _AdmissionConflict) else conflict
+            for field in ("ok", "original_accepted", "session_accepted", "current_turn_accepted",
+                          "submitted", "send_attempted", "native_write_confirmed"):
+                if type(native.get(field)) is bool:
+                    result[field] = native[field]
+            if native.get("outcome") == "unknown":
+                result["outcome"] = "unknown"
         except Exception:
             result = {"status": "unknown", "outcome": "unknown"}
         with db:
-            db.execute("UPDATE notices SET result=? WHERE id=?", (_json(result).decode(), notice["id"]))
+            scope = result.get("delivery_receipt", {}).get("scope", "unknown")
+            definite = wake_recovery.native_admission_state(result, mode, scope) == "not_submitted"
+            saved = {**result, "_routes": [*attempted, route], "_not_submitted": definite}
+            db.execute("UPDATE notices SET result=? WHERE id=?", (_json(saved).decode(), notice["id"]))
     return result
 
 
-def _receive(settings, source, envelope, notice, request_report=False):
+def _schedule_recovery(root, route, peer, notice, result):
+    from src.runtime import wake_recovery, wake_worker
+
+    conflict = isinstance(result, _AdmissionConflict)
+    if result.get("awaiting_native_result") and not conflict:
+        return {"id": notice["id"], "status": "awaiting_native_result", "scheduled": False}
+    try:
+        if conflict:
+            recovery = wake_recovery.remember(root, notice, {"status": "native_not_attempted_conflict", "submitted": False},
+                                              route=route, peer=peer, admission_conflict=True)
+        else:
+            recovery = wake_recovery.remember(root, notice, result, route=route, peer=peer)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        return {"id": notice["id"], "scheduled": False, "status": "unverified"}
+    if recovery.get("scheduled"):
+        return {**recovery, "worker": wake_worker.resume(root)}
+    return recovery
+
+
+def _receive(settings, source, envelope, notice, request_report=False, *, route="relay"):
     result = messages.handle(settings.root, "deliver", envelope)
     stored = result["message"]
     item = {"id": result["id"], "seq": result["seq"], "inbox_status": result["status"]}
@@ -346,7 +479,10 @@ def _receive(settings, source, envelope, notice, request_report=False):
         item["session_notification"] = {"status": "unverified_reply_origin"}
     else:
         queue = stored["recipient_endpoint"].get("delivery") == "queue"
-        item["session_notification"] = _notify_once(settings.root, notice, queue)
+        item["session_notification"] = _notify_once(settings.root, notice, queue, route=route)
+        recovery = _schedule_recovery(settings.root, route, source, notice, item["session_notification"])
+        if recovery.get("scheduled") or recovery["status"] == "unverified":
+            item["wake_recovery"] = recovery
     if request_report and not item["session_notification"].get("awaiting_native_result"):
         item["_report"] = _report(settings, source, envelope, item)
     return item

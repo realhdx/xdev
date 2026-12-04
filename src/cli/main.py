@@ -6,6 +6,7 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 from uuid import uuid4
 
@@ -35,8 +36,13 @@ def _request(root, service, action, payload):
         from src.runtime import surfaces
         result = surfaces.handle(root, action, payload)
     elif service == "ai" and action == "notify":
-        from src.adapters import sessions
-        result = sessions.notify(root, payload)
+        from src.runtime import session_relay
+        result = session_relay.notify_local(root, payload)
+        recovery = session_relay._schedule_recovery(root, "local", None, payload, result)
+        if recovery.get("scheduled"):
+            result = {**result, "wake_recovery": {"scheduled": True, "worker": recovery["worker"]}}
+        elif recovery["status"] == "unverified":
+            result = {**result, "wake_recovery": {"scheduled": False, "worker": "unconfirmed"}}
     else:
         raise ValueError("Unknown operation")
     return {"ok": True, **result}
@@ -144,6 +150,12 @@ def _parser(parser_class=argparse.ArgumentParser):
         "Send to a device inbox. To notify an AI session on that device, supply both "
         "--client and --session. Admission/queue acceptance does not prove model processing."))
     forward = actions.add_parser("forward", help="Send your comment with a copy of a received letter")
+    reply = actions.add_parser("reply", help="Reply to one message; its saved address supplies the destination")
+    for command in (send, forward, reply):
+        ai_delivery = command.add_mutually_exclusive_group()
+        ai_delivery.add_argument("--steer", action="store_true", help="Request current-turn delivery on a supported receiver")
+        ai_delivery.add_argument("--queue", action="store_true", help="Explicitly allow delivery in a later turn")
+        ai_delivery.add_argument("--idle-only", action="store_true", help="Defer delivery while the target chat is active or unverified")
     forward.add_argument("message_id")
     send.add_argument("--forward-of", help="Forward this received letter through the standard send action")
     for command in (send, forward):
@@ -177,10 +189,6 @@ def _parser(parser_class=argparse.ArgumentParser):
         command.add_argument("--session", help="Existing AI session ID on the recipient device; requires --client")
         command.add_argument("--codex-home", help="Existing absolute Codex home on the recipient device; only --client codex")
         command.add_argument("--claude-home", help="Claude config home on the recipient device containing sessions/; only --client claude")
-        ai_delivery = command.add_mutually_exclusive_group()
-        ai_delivery.add_argument("--steer", action="store_true", help="DSH/OpenCode: deliver to the current turn at its next native step (default for these clients)")
-        ai_delivery.add_argument("--queue", action="store_true", help="Explicitly wait for the next turn instead of current-turn delivery")
-        ai_delivery.add_argument("--idle-only", action="store_true", help="DSH/OpenCode: defer when the target session is active or unverified")
         source = command.add_mutually_exclusive_group()
         source.add_argument("--text")
         source.add_argument("--text-file", type=Path)
@@ -190,7 +198,6 @@ def _parser(parser_class=argparse.ArgumentParser):
         command.add_argument("--also-profile", action="append", nargs=4, default=[],
                              metavar=("DEVICE", "CLIENT", "SESSION", "PROFILE"),
                              help="Address an additional chat in a specific profile")
-    reply = actions.add_parser("reply", help="Reply to one message; its saved address supplies the destination")
     reply.add_argument("message_id")
     reply.add_argument("--text", required=True)
     reply.add_argument("--intent", choices=contact.INTENTS)
@@ -448,7 +455,9 @@ def _send(root, args, *, attachment=None, group=None, linked_to=None):
     if "delivery" not in result and result.get("inbox_status") == "not_attempted":
         from src.runtime.delivery_status import summarize
         result.setdefault("id", args.id)
-        result["delivery"] = summarize(result)
+        result["delivery"] = summarize({**result, "status": "not_submitted"})
+        if result.get("error_code") == "MESSAGE_RECALLED":
+            result["delivery"]["retry"] = "never"
     return result
 
 
@@ -546,9 +555,10 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
         if requested_mode == "unsupported_requires_binding":
             return {"ok": False, "status": "requires_receiver_binding",
                     "error_code": "DELIVERY_MODE_UNSUPPORTED", "client": client, "session": session,
+                    "host": target, "recipient_identity": _address(target, client, session, codex_home or claude_home),
                     "inbox_status": "not_attempted", "session_status": "not_attempted",
                     "current_turn_accepted": False, "session_accepted": False,
-                    "next_action": "This receiver has not advertised immediate admission. Bind a capable receiver, or explicitly request a supported queue mode."}
+                    "next_action": "The sending adapter does not support the selected mode. Check the exact address with msg preflight and inspect sender_adapter_modes; choose delayed delivery only if appropriate."}
         if args.transport == "nats":
             raise ValueError("For an addressed chat choose auto, direct, ssh, relay, sqs or github")
         if return_endpoint is None and not args.one_way:
@@ -678,7 +688,10 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
         for field in ("error_code", "error_message", "next_action"):
             result.pop(field, None)
         if verdict["state"] == "pending_wake":
-            result["next_action"] = "Query msg status with this message ID. The recipient mailbox has the letter."
+            if result.get("wake_recovery", {}).get("worker") in {"started", "running"}:
+                result["next_action"] = "The recipient scheduled a native wake for this letter. Check its original ID for admission or a reply."
+            else:
+                result["next_action"] = "Query msg status with this message ID. The recipient mailbox has the letter."
     return {**result, "delivery": verdict, "preflight": preflight, "communication_intent": args.intent,
             "intent_delivery": "unspecified" if args.intent is None else
                                "recipient_copy_confirmed" if received_intent == args.intent else "unverified"}
@@ -726,6 +739,10 @@ def _send_to_inbox(root, target, call, channel, envelope, participants, notifica
     except (OSError, RuntimeError) as exc:
         admitted = {**_error(exc), "outcome": "unknown"}
     result["session_notification"] = admitted
+    recovery = admitted.get("wake_recovery")
+    if (isinstance(recovery, dict) and type(recovery.get("scheduled")) is bool
+            and recovery.get("worker") in {"started", "running", "no_work", "start_failed", "unconfirmed"}):
+        result["wake_recovery"] = {"scheduled": recovery["scheduled"], "worker": recovery["worker"]}
     result["delivery_mode"] = admitted.get("delivery_mode", result["delivery_mode"])
     delivery_receipt = acceptance(admitted, requested_mode, spec)
     result["delivery_receipt"] = delivery_receipt
@@ -772,6 +789,9 @@ def _parse_and_run(root, argv, *, parser=None):
         return xdev_file.main(argv[1:], root=root)
     parser = parser or _parser()
     args = parser.parse_args(argv)
+    if args.service in {"ai", "msg"} and (root / "state/wake-recovery.sqlite3").is_file():
+        from src.runtime import wake_worker
+        wake_worker.resume(root)
     if args.service == "msg" and args.action == "send":
         if args.forward_of is not None:
             args.action, args.message_id = "forward", args.forward_of
@@ -807,6 +827,9 @@ def _parse_and_run(root, argv, *, parser=None):
                 expanded.extend(["--" + field.replace("_", "-"), value])
         if args.delivery_report:
             expanded.append("--delivery-report")
+        for mode in ("steer", "queue", "idle_only"):
+            if getattr(args, mode):
+                expanded.append("--" + mode.replace("_", "-"))
         args = parser.parse_args(expanded)
         args.audience = audience
     if args.service == "msg" and args.action == "read":
@@ -962,9 +985,12 @@ def _parse_and_run(root, argv, *, parser=None):
                           "delivery_receipt": acceptance({}, requested_mode, spec),
                           "next_action": "Bind a receiver advertising immediate admission, or explicitly request a supported queue mode."}
             else:
-                options = {"force_queue": True} if spec.get("force_queue_option") and args.queue else {}
-                native = sessions.submit(root, args.id, args.session, args.client,
-                                         steer, args.idle_only, args.codex_home, args.claude_home, **options)
+                from src.runtime import session_relay
+                notice = {"id": args.id, "session": args.session, "client": args.client}
+                notice.update({k: v for k, v in (("steer", steer), ("idle_only", args.idle_only),
+                              ("codex_home", args.codex_home), ("claude_home", args.claude_home),
+                              ("force_queue", spec.get("force_queue_option") and args.queue)) if v})
+                native = session_relay.notify_local(root, notice, selected_mode=requested_mode)
                 delivery_receipt = acceptance(native, requested_mode, spec)
                 scope = delivery_receipt["scope"]
                 result = {**native, "requested_delivery_mode": requested_mode,
@@ -1037,16 +1063,33 @@ def _parse_and_run(root, argv, *, parser=None):
     if service == "msg":
         from src.runtime import messages
         result = messages.display_addresses(root, result)
+        if args.action in {"send", "forward", "status"}:
+            contact.guide(result, args)
     return _emit(result)
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["_wake-scheduled"]:
+        if len(argv) != 1:
+            return 2
+        # A scheduled pythonw process has no console. Only the installed launcher
+        # selects the root; the task accepts no letter, session, or program arguments.
+        from src.runtime import wake_worker
+        try:
+            wake_worker._scheduled(transport.home())
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            if sys.stderr is not None:
+                print(str(exc), file=sys.stderr)
+            return 1
+        return 0
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stdin.reconfigure(encoding="utf-8")
-    argv = sys.argv[1:] if argv is None else list(argv)
     if argv == ["mcp"]:
         from src.adapters import mcp_stdio
         try:
+            from src.runtime import wake_worker
+            wake_worker.resume(transport.home())
             mcp_stdio.run()
         except (OSError, RuntimeError, ValueError) as exc:
             print(str(exc), file=sys.stderr)

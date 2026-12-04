@@ -1,5 +1,6 @@
 """Simulate daemon time without GitHub access or real sleep."""
 
+import ssl
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +12,15 @@ class EndOfTrace(Exception):
 
 
 class IdlePolling(unittest.TestCase):
+    def test_interrupted_tls_connection_retries_but_certificate_failure_stops(self):
+        for error in (ssl.SSLEOFError(8, "early EOF"), ssl.SSLZeroReturnError(6, "TLS closed")):
+            with self.subTest(error=type(error).__name__), patch(
+                    "http.client.HTTPSConnection.request", side_effect=error), self.assertRaises(github_mail.Unavailable):
+                github_mail._http("example.invalid", "GET", "/", {})
+        with patch("http.client.HTTPSConnection.request", side_effect=ssl.SSLCertVerificationError(
+                1, "unknown certificate")), self.assertRaisesRegex(ValueError, "TLS verification failed"):
+            github_mail._http("example.invalid", "GET", "/", {})
+
     def delays(self, outcomes):
         delays, reports = [], []
 

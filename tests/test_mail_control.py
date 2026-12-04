@@ -27,6 +27,46 @@ class MailControlTests(unittest.TestCase):
         gh.publish(self.sites["alpha"], self.letter)
         self.poll("beta")
 
+    def test_idle_host_recovers_one_notice_and_only_new_requesters_receive_its_ack(self):
+        from src.adapters.mail_arrival import Subscription
+        from src.runtime import delivery_status, mail_lifecycle
+        from unittest.mock import Mock
+
+        a, b = self.sites["alpha"], self.sites["beta"]
+        target = self.addresses["beta"]
+        sub = Subscription(b, peer="alpha", client=target["client"], session=target["session"])
+        self.deliver_original()
+        dispatch = Mock(side_effect=["not_submitted", "accepted"])
+        now = time.time()
+        with patch("src.adapters.mail_arrival.time.time", return_value=now):
+            first = sub.poll(dispatch)
+            self.assertEqual(first[0]["status"], "not_submitted")
+            self.assertEqual(sub.poll(dispatch), [])
+        with patch("src.adapters.mail_arrival.time.time", return_value=now + 10):
+            second = sub.poll(dispatch)
+            self.assertEqual(second[0]["status"], "accepted")
+            self.assertEqual(first[0]["notice_id"], second[0]["notice_id"])
+            self.assertEqual(sub.poll(dispatch), [])
+        sub.disable()
+
+        base = self.payload("status")
+        def check(command):
+            initial = mail_control.submit(a, "beta", command)
+            self.poll("beta")
+            self.poll("alpha")
+            return initial, mail_control.latest(a, "beta", command)["evidence"]
+
+        _, legacy = check(base)
+        self.assertNotIn("host_placement", legacy)
+        extended = {**base, "operation_id": mail_lifecycle.HOST_PLACEMENT_QUERY}
+        request, evidence = check(extended)
+        self.assertEqual(evidence["host_placement"], "original_session")
+        self.assertIsNone(evidence["read_at"])
+        self.assertEqual(delivery_status.summarize({"id": self.letter["id"]}, observation=evidence)["state"], "accepted")
+        with patch("src.runtime.mail_control.time.time", return_value=now + 65):
+            later = mail_control.submit(a, "beta", extended)
+        self.assertNotEqual(later["request_id"], request["request_id"])
+
     def test_recall_requires_a_real_receiver_decision_and_never_wakes_a_model(self):
         self.deliver_original()
         req = self.payload()

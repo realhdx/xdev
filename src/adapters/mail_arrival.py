@@ -23,6 +23,18 @@ def _reader(path):
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
 
 
+def host_accepted(root, seq, identifier, received_at):
+    """Read a host ACK for this exact inbox row, including after the host unsubscribes."""
+    path = Path(root) / "state" / "github-mail.sqlite3"
+    if not path.is_file():
+        return False
+    with closing(_reader(path)) as db:
+        if "accepted_letter" not in {r[1] for r in db.execute("PRAGMA table_info(local_events)")}:
+            return False
+        return db.execute("SELECT 1 FROM local_events WHERE inbox_seq=? AND accepted_letter=? "
+                          "AND letter_received_at=?", (seq, identifier, received_at)).fetchone() is not None
+
+
 class Subscription:
     """Opening opts in for future mail. Reopening resumes this exact subscription."""
 
@@ -63,6 +75,9 @@ class Subscription:
                 "WHERE state='ready'"
             )
             db.execute("BEGIN IMMEDIATE")
+            if "accepted_letter" not in {r[1] for r in db.execute("PRAGMA table_info(local_events)")}:
+                db.execute("ALTER TABLE local_events ADD COLUMN accepted_letter TEXT")
+                db.execute("ALTER TABLE local_events ADD COLUMN letter_received_at TEXT")
             row = db.execute(
                 "SELECT generation FROM host_subscriptions WHERE subscription=?", (self.key,)
             ).fetchone()
@@ -106,21 +121,22 @@ class Subscription:
             )
             db.execute("DELETE FROM host_arrivals WHERE generation=?", (self.generation,))
 
-    def _eligible(self, seq):
+    def _eligible_letter(self, seq):
+        """Identify the exact unread letter that this host may be asked to process."""
         if not self.inbox.is_file():
             return False
         with closing(_reader(self.inbox)) as inbox:
             columns = {c[1] for c in inbox.execute("PRAGMA table_info(messages)")}
             active = " AND withdrawn_at IS NULL" if "withdrawn_at" in columns else ""
             row = inbox.execute(
-                """SELECT kind,sender,recipient,received_at,recipient_identity,recipient_endpoint,
+                """SELECT id,kind,sender,recipient,received_at,recipient_identity,recipient_endpoint,
                                    sender_endpoint,reply_to FROM messages WHERE seq=? AND read_at IS NULL
                                    AND envelope_version=2 AND kind IN ('message','reply')""" + active,
                 (seq,),
             ).fetchone()
         if not row:
             return False
-        kind, sender, recipient, received, identity, endpoint, author, parent = row
+        identifier, kind, sender, recipient, received, identity, endpoint, author, parent = row
         directory = transport.directory(self.root)
         if (
             not directory.same(sender, self.peer)
@@ -136,12 +152,12 @@ class Subscription:
         if endpoint and (endpoint.get("channel") == "tool_result" or endpoint.get("delivery") == "queue"):
             return False
         if kind == "message":
-            return parent is None
+            return (identifier, received) if parent is None else None
         if not endpoint or not author:
             return False
         # Ingress has validated the non-empty body. Do not load it into this
         # host callback path. Authenticate the original sender and return chat again.
-        return outbox.permits_reply(
+        permitted = outbox.permits_reply(
             self.root,
             {
                 "kind": kind,
@@ -151,6 +167,7 @@ class Subscription:
                 "recipient_endpoint": endpoint,
             },
         )
+        return (identifier, received) if permitted else None
 
     def _scan(self, limit):
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
@@ -168,7 +185,7 @@ class Subscription:
                 (cursor, limit),
             ).fetchall()
             for _, seq, kind in events:
-                if kind == "session_mail_available" and seq > initial and self._eligible(seq):
+                if kind == "session_mail_available" and seq > initial and self._eligible_letter(seq):
                     db.execute(
                         "INSERT OR IGNORE INTO host_arrivals(generation,seq,state) VALUES (?,?,'ready')",
                         (self.generation, seq),
@@ -213,7 +230,7 @@ class Subscription:
                 with db:
                     # Reserve before touching the host, including across processes.
                     claimed = db.execute(
-                        """UPDATE host_arrivals SET state='unknown',attempts=attempts+1
+                        """UPDATE host_arrivals SET state='submitting',attempts=attempts+1
                                             WHERE generation=? AND seq=? AND state='ready' AND due<=?
                                             RETURNING attempts""",
                         (self.generation, seq, time.time()),
@@ -225,18 +242,34 @@ class Subscription:
                     "SELECT 1 FROM host_subscriptions WHERE subscription=? AND generation=?",
                     (self.key, self.generation),
                 ).fetchone()
-                if not enabled or not self._allowed() or not self._eligible(seq):
+                letter = self._eligible_letter(seq) if enabled and self._allowed() else None
+                if not letter:
                     status = "suppressed"
                 else:
-                    try:
-                        status = dispatch(seq, token)
-                    except Exception:
-                        status = "unknown"
-                    if status not in ("accepted", "not_submitted", "unknown"):
-                        status = "unknown"
-                retry = status == "not_submitted"
+                    from src.runtime import wake_recovery
+                    owner, previous = wake_recovery.reserve_admission(self.root, letter[0], source="github")
+                    if owner:
+                        active = db.execute("SELECT 1 FROM host_subscriptions WHERE subscription=? AND generation=?",
+                                            (self.key, self.generation)).fetchone()
+                        if not active or not self._allowed() or self._eligible_letter(seq) != letter:
+                            wake_recovery.finish_admission(self.root, letter[0], owner, "not_submitted")
+                            status = "suppressed"
+                        else:
+                            try:
+                                status = dispatch(seq, token)
+                            except Exception:
+                                status = "unknown"
+                            if status not in ("accepted", "not_submitted", "unknown"):
+                                status = "unknown"
+                            wake_recovery.finish_admission(self.root, letter[0], owner, status)
+                    else:
+                        status = "waiting_for_other_route" if previous == "reserved" else "suppressed"
+                retry = status in ("not_submitted", "waiting_for_other_route")
                 delay = min(300, 2 ** min(claimed[0], 9)) if retry else 0
                 with db:
+                    if status == "accepted":
+                        db.execute("UPDATE local_events SET accepted_letter=?,letter_received_at=? "
+                                   "WHERE inbox_seq=? AND kind='session_mail_available'", (*letter, seq))
                     db.execute(
                         "UPDATE host_arrivals SET state=?,due=? WHERE generation=? AND seq=?",
                         ("ready" if retry else status, time.time() + delay, self.generation, seq),

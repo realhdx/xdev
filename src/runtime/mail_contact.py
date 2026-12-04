@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY, author TEXT, recipien
   intent TEXT, issued TEXT, submitted TEXT, recorded TEXT, parent TEXT);
 CREATE TABLE IF NOT EXISTS letter_evidence(id TEXT, author TEXT, recipient TEXT, received TEXT,
   read_at TEXT, withdrawn TEXT, reply_json TEXT, PRIMARY KEY(id,author,recipient));
+CREATE TABLE IF NOT EXISTS letter_admissions(id TEXT, author TEXT, recipient TEXT, placement TEXT NOT NULL,
+  PRIMARY KEY(id,author,recipient));
 """
 
 
@@ -159,8 +161,10 @@ def before_send(root, envelope, intent):
 
 def after_send(root, identifier, result):
     fields = ("transport", "status", "inbox_status", "session_status", "session_accepted",
-              "current_turn_accepted", "return_channel", "error_code")
+              "current_turn_accepted", "return_channel", "error_code", "requested_delivery_mode", "client")
     evidence = {k: result[k] for k in fields if k in result}
+    if result.get("wake_recovery"):
+        evidence["wake_recovery"] = result["wake_recovery"]
     if result.get("delivery_receipt", {}).get("scope"):
         evidence["delivery_receipt"] = {"scope": result["delivery_receipt"]["scope"]}
     with closing(database(root)) as db, db:
@@ -168,6 +172,10 @@ def after_send(root, identifier, result):
         previous = db.execute("SELECT submitted FROM dispatches WHERE id=?", (identifier,)).fetchone()
         if previous and previous["submitted"]:
             saved = json.loads(previous["submitted"])
+            if result.get("route_reused"):
+                for field in ("requested_delivery_mode", "client", "wake_recovery"):
+                    if field in saved:
+                        evidence.setdefault(field, saved[field])
             # Failed retries cannot erase an earlier acknowledgement for this exact ID.
             if (saved.get("inbox_status") in {"received", "duplicate"} and
                     evidence.get("inbox_status") not in {"received", "duplicate"}):
@@ -239,6 +247,12 @@ def confirmed_delivery(root, identifier, actor, target, observation, linked):
                 received=coalesce(received,excluded.received),read_at=coalesce(read_at,excluded.read_at),
                 withdrawn=coalesce(withdrawn,excluded.withdrawn),reply_json=coalesce(reply_json,excluded.reply_json)""",
                        (*key, received, read, withdrawn, reply))
+        placement = observed.get("host_placement") if received else None
+        if placement in {"original_session", "current_turn", "next_turn"}:
+            db.execute("""INSERT INTO letter_admissions VALUES(?,?,?,?) ON CONFLICT(id,author,recipient)
+                DO UPDATE SET placement=excluded.placement WHERE placement='next_turn' OR excluded.placement='current_turn'""",
+                       (*key, placement))
+        admission = db.execute("SELECT placement FROM letter_admissions WHERE id=? AND author=? AND recipient=?", key).fetchone()
         row = db.execute("SELECT * FROM letter_evidence WHERE id=? AND author=? AND recipient=?", key).fetchone()
     if not row:
         return observation, linked
@@ -247,4 +261,6 @@ def confirmed_delivery(root, identifier, actor, target, observation, linked):
                     withdrawn_at=row["withdrawn"])
     if row["read_at"]:
         evidence.update(read_at=row["read_at"], read_scope="session")
+    if admission:
+        evidence["host_placement"] = admission[0]
     return evidence, linked or json.loads(row["reply_json"] or "null")

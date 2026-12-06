@@ -2,6 +2,7 @@
 
 from src.runtime import messages, outbox, session_relay, transport
 from src.runtime.device_names import valid_name
+from src.adapters import recipe_guidance
 
 
 OPERATIONS = {("msg", "deliver"), ("ai", "notify"), ("msg", "control")}
@@ -39,12 +40,14 @@ def _notify(root, devices, peer, notice):
     recovery = session_relay._schedule_recovery(root, "ssh-mail", peer, notice, result)
     receipt = result.get("delivery_receipt", {})
     if receipt.get("scope", "unknown") == "unknown":
+        public = recipe_guidance.signal(result.get("recipe_feedback"))
+        details = {"recipe_feedback": public} if public else {}
         if result.get("status") in {"requires_activation", "requires_receiver_binding", "deferred_in_inbox"}:
-            response = {"ok": False, "status": result["status"]}
+            response = {"ok": False, "status": result["status"], **details}
             if recovery.get("scheduled") or recovery["status"] == "unverified":
                 response["wake_recovery"] = recovery
             return response
-        response = {"ok": False, "status": "unknown", "outcome": "unknown"}
+        response = {"ok": False, "status": "unknown", "outcome": "unknown", **details}
         if recovery.get("scheduled"):
             response["wake_recovery"] = recovery
         return response

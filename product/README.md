@@ -4,7 +4,7 @@
 
 xdev 让指定的 AI 聊天彼此寄信、沿原信回复，也能通过同一套 CLI 和 MCP 工具操作文件、运行任务。聊天可以在同一台 Windows 设备上，也可以位于已配对的不同设备上。
 
-本手册对应 `windows-pair` 1.1.2。[客户端接入与验证](CLIENTS.md) · [本版新功能](RELEASE-NOTES.md) · [版本记录](CHANGELOG.md)
+本手册对应 `windows-pair` 1.1.4。[客户端接入与验证](CLIENTS.md) · [本版新功能](RELEASE-NOTES.md) · [版本记录](CHANGELOG.md)
 
 从[网页和 Windows 窗口](#读取网页与应用窗口)读取材料后，可以把摘录、来源和问题寄给指定聊天。随包手册还涵盖[原聊天自动寻址](../design/host-discovery.md)、[空闲唤醒](../design/paired-folder-mail.md)、[多人交接](../design/mail-lifecycle.md)和[归档恢复](../design/mail-retention.md)。WorkBuddy 插件附有[原聊天查信与回信指引](../integrations/workbuddy/skills/xdev-session-mail/SKILL.md)。
 
@@ -12,13 +12,15 @@ xdev 让指定的 AI 聊天彼此寄信、沿原信回复，也能通过同一�
 
 发信前可查询指定聊天的状态与观测时间；发信后可区分入箱、排队、已读、处理及回信意向。新增未读召回、版本关联、临时附件配额与可校验的本地归档。私仓支持静默状态与撤回请求，配对目录支持按已登记的原会话唤醒。[状态与空间管理](../design/mail-lifecycle.md) · [配对目录接入](../design/paired-folder-mail.md)
 
+首次使用时，`xdev help choose zh` 帮助选择本机工具、跨机会话、文件或界面入口。各组用法可按需查询，例如 `xdev help msg send`。
+
 ## 安装方式，二选一
 
 - **[手动安装](#安装与配对)**。下载同一发行的安装包和校验文件，在所选 Windows 设备上安装。跨设备传文件或执行命令时再配置 SSH。
 - **[交给 AI 安装](AI-DEPLOY.md)**。把下面一句话发给能操作目标电脑的助手。
 
 ```text
-请从 https://github.com/realhdx/xdev/releases/tag/v1.1.2 下载 xdev 安装包和校验文件，按包内 AI 部署指南在我指定的 Windows 设备上安装并验证。
+请从 https://github.com/realhdx/xdev/releases/tag/v1.1.4 下载 Windows Pair 安装包和校验文件，按包内 AI 部署指南在我指定的 Windows 设备上安装或升级 xdev，并验证结果。
 ```
 
 ## 运行条件
@@ -49,10 +51,10 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes lab-ssh "python --version"
 
 ### 2. 校验并解压
 
-从同一发行版本下载 `xdev-windows-pair-1.1.2.zip` 和同名 `.zip.sha256` 校验文件。部署多台时使用同一份包。在每台目标电脑的下载目录运行下面的 PowerShell。若没有 `py` 启动器，以 `& '解释器的完整路径'` 替换示例中的 `py -3.14`。
+从 [Windows Pair 1.1.4 发行页](https://github.com/realhdx/xdev/releases/tag/v1.1.4) 下载 `xdev-windows-pair-1.1.4.zip` 和同名 `.zip.sha256` 校验文件。部署多台时使用同一份包。在每台目标电脑的下载目录运行下面的 PowerShell。若没有 `py` 启动器，以 `& '解释器的完整路径'` 替换示例中的 `py -3.14`。
 
 ```powershell
-$zip = (Resolve-Path '.\xdev-windows-pair-1.1.2.zip').Path
+$zip = (Resolve-Path '.\xdev-windows-pair-1.1.4.zip').Path
 $expected = ((Get-Content -LiteralPath ($zip + '.sha256') -TotalCount 1) -split '\s+')[0]
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $expected) { throw '发布包校验失败' }
 $kit = Join-Path (Split-Path $zip) ([IO.Path]::GetFileNameWithoutExtension($zip))
@@ -84,7 +86,7 @@ py -3.14 -I -B -X utf8 install.py install --expect-current none --name 实验室
 
 ### 4. 验证安装
 
-在每台已安装设备上，`--version` 应显示 `xdev 1.1.2 (windows-pair)`，`who` 应返回本机身份，`status` 应返回 `active_verified: true`。日常使用稳定入口 `xdev.cmd`，解压目录留作维护。
+在每台已安装设备上，`--version` 应显示 `xdev 1.1.4 (windows-pair)`，`who` 应返回本机身份，`status` 应返回 `active_verified: true`。日常使用稳定入口 `xdev.cmd`，解压目录留作维护。
 
 ```powershell
 $xdev = Join-Path $env:LOCALAPPDATA 'CrossDeviceCollab\xdev.cmd'
@@ -130,6 +132,8 @@ $chat = '<目标聊天ID>'
 & $xdev msg read '<来信ID>'
 & $xdev msg reply '<来信ID>' --text '导出文件有 12 行数据。'
 ```
+
+在本机 Windows 命令行，可用 `--text-file` 从 UTF-8 文件发信、转寄或回复。例如，`msg reply 原信ID --text-file .\reply.txt` 会保留空行和末尾换行。通过 MCP、DeepSeek Harness 或 Channels 邮件工具调用这三种操作时，用 `--text` 直接提供正文或转寄附言，可包含多行。
 
 - **转寄与引用**。用 `msg forward 来信ID --to 设备 --client 客户端 --session 聊天ID --text '补充意见'` 附上完整原件。新收件人用 `msg reply` 回复转寄者，加 `--audience original-author` 可另回原作者。
 - **群发**。首信可用 `--also 设备 客户端 聊天ID` 追加收件人，各自保留已读和回信。用 `--audience all` 回复讨论成员。正文中引用的外部文件可用 `file push` 另行传送。

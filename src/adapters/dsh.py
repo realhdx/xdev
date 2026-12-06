@@ -27,6 +27,21 @@ from src.runtime import local_ipc, messages, transport
 PROTOCOL = 1
 TIMEOUT = 8
 BRIDGE_MARKER = ".xdev-dsh-bridge.json"
+_INSTALL_RECEIVER = "Run the xdev DSH client installer on the receiving device to enable automatic original-chat discovery."
+READINESS_DETAILS = {
+    "reason": ("ambiguous_live_binding", "binding_limit_reached"),
+    "resolution": ("host_checks_on_delivery",),
+    "error_code": ("DSH_SESSION_NOT_BOUND", "DSH_RECEIVER_NOT_LOADED"),
+    "next_action": (_INSTALL_RECEIVER,),
+}
+
+
+class AmbiguousBinding(ValueError):
+    """Several live bridges match; readiness reports a reason code instead of this text."""
+
+
+class BindingLimit(ValueError):
+    """Too many bridge bindings to inspect within the bound."""
 
 
 def _bridge_scope(directory, profile):
@@ -210,7 +225,7 @@ def _live_bindings(root):
     override = os.environ.get("XDEV_DSH_BRIDGE")
     paths = [Path(override) / "binding.json"] if override else list((root / "state/dsh").glob("*/binding.json"))
     if len(paths) > 32:
-        raise ValueError("Too many DSH bridge bindings; select XDEV_DSH_BRIDGE on the target")
+        raise BindingLimit("Too many DSH bridge bindings; select XDEV_DSH_BRIDGE on the target")
     found = []
     for path in paths:
         try:
@@ -239,17 +254,16 @@ def _binding(root, session, preferred_profile=None):
     else:
         found = exact or automatic
     if len(found) > 1:
-        raise ValueError("Ambiguous DSH profile: several live bridges bind the same exact session")
+        raise AmbiguousBinding("Ambiguous DSH profile: several live bridges bind the same exact session")
     return found[0] if found else None
 
 
 def _missing_receiver(root, session):
     live = bool(_live_bindings(root))
-    command = "Run the xdev DSH client installer on the receiving device to enable automatic original-chat discovery."
     return {"bound": False, "session": session,
             "error_code": "DSH_SESSION_NOT_BOUND" if live else "DSH_RECEIVER_NOT_LOADED",
             "binding_state": "unlisted_in_live_receiver" if live else "no_live_receiver",
-            "next_action": command,
+            "next_action": _INSTALL_RECEIVER,
             "optional_scoped_command": "py -3.14 -B deploy/dsh_roots.py --session " + session + " --apply"}
 
 
@@ -262,6 +276,26 @@ def receiver_binding(root, session):
             return {"bound": True, "session": session, "binding_state": "host_checks_exact_active_original"}
         return {"bound": True, "session": session}
     return _missing_receiver(root, session)
+
+
+def readiness(root, session):
+    """sessions.readiness hook: the binding view above, without an IPC call to the host.
+
+    receiver_binding parses each live binding.json, which holds the bridge token, in memory.
+    Only fixed fields and reason codes leave this function; the token and file paths do not.
+    """
+    try:
+        binding = receiver_binding(root, session)
+    except AmbiguousBinding:
+        return {"state": "ambiguous", "reason": "ambiguous_live_binding"}
+    except BindingLimit:
+        return {"state": "incomplete", "reason": "binding_limit_reached"}
+    if str(binding.get("binding_state", "")).startswith("host_checks_"):
+        return {"state": "ready", "resolution": "host_checks_on_delivery"}
+    if binding.get("bound"):
+        return {"state": "ready"}
+    return {"state": "not_ready", "status": "requires_receiver_binding",
+            **{key: binding[key] for key in ("error_code", "next_action") if binding.get(key)}}
 
 
 def _envelope(body, token):

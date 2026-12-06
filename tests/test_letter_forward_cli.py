@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from src.adapters import caller_context, inprocess_cli, sessions
 from src.cli import main
-from src.runtime import letter_attachment, messages
+from src.runtime import cli_result, letter_attachment, messages
 
 
 A = {"device": "laptop", "client": "codex", "session": "00000000-0000-4000-8000-000000000001"}
@@ -109,6 +109,41 @@ class ForwardThroughCli(unittest.TestCase):
         invite = self.ok(B, *arguments, "--intent", "invite")
         self.assertEqual(len({original["id"], notice["id"], invite["id"]}), 3)
         self.assertEqual(notice["id"], self.ok(B, *arguments, "--intent", "inform")["id"])
+
+    def test_local_reply_file_preserves_multiline_body_and_reuses_inline_reply_id(self):
+        self.ok(A, "send", *target(B), "--id", "first-letter", "--text", ORIGINAL)
+        body = "--第一行：核验 µm\r\n\r\n第二段。\n最后一行\r\n"
+        path = self.roots["desktop"] / "核验 正文.txt"
+        argv = ["msg", "reply", "first-letter", "--text-file", str(path)]
+        for encoding in ("utf-8-sig", "utf-8"):
+            with self.subTest(encoding=encoding):
+                path.write_bytes(body.encode(encoding))
+                with caller_context.bind_dsh(B["session"]), cli_result.capture():
+                    result = main._parse_and_run(self.roots["desktop"], argv)
+                self.assertTrue(result["ok"], result)
+                inline = self.ok(B, "reply", "first-letter", "--text=" + body)
+                self.assertEqual(inline["id"], result["id"])
+                self.assertEqual([msg["reply_to"] for msg in self.addressed(A, body)], ["first-letter"])
+
+    def test_reply_file_is_cli_only_and_exclusive_with_inline_text(self):
+        path = self.roots["desktop"] / "absent.txt"
+        parser = main._parser(parser_class=inprocess_cli.QuietArgumentParser)
+        with self.assertRaises(inprocess_cli.CLIArgumentError):
+            parser.parse_args(["msg", "reply", "first-letter", "--text", "body", "--text-file", str(path)])
+        with self.assertRaises(inprocess_cli.CLIHelpRequested) as help_request:
+            parser.parse_args(["msg", "reply", "--help"])
+        self.assertIn("--text-file", help_request.exception.text)
+        self.assertNotIn("--text-file", inprocess_cli.help_text("msg", "reply"))
+        with patch("src.cli.main.read_body_file", side_effect=AssertionError("must reject before opening the file")):
+            result = self.call(B, "reply", "first-letter", "--text-file", str(path))
+        self.assertEqual(result["error_code"], "CLI_ARGUMENT_ERROR")
+
+    def test_oversized_local_reply_file_is_rejected_before_dispatch(self):
+        path = self.roots["desktop"] / "long.txt"
+        path.write_bytes(("长" * 65537).encode("utf-8"))
+        with caller_context.bind_dsh(B["session"]), cli_result.capture(), self.assertRaisesRegex(ValueError, "65,536"):
+            main._parse_and_run(self.roots["desktop"], ["msg", "reply", "first-letter", "--text-file", str(path)])
+        self.admitted.assert_not_called()
 
     def test_mixed_group_forward_keeps_copies_and_bytes_on_retry(self):
         names = self.enable_old_readers()

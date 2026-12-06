@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -13,6 +14,8 @@ from src.adapters import antigravity, mcp_stdio
 
 FIRST = "c8a2e7f3-66ad-430a-a21d-387ba4d02dda"
 SECOND = "ab676e4b-b761-41bb-8ba8-aeb9ce29549c"
+FIXED = "cbe5d6b9-b070-4a89-a79e-62442450a8fe"
+SIBLING = "2c85d00f-57ba-4924-9605-2b3560557d20"
 
 
 def native_metadata(chat, **changes):
@@ -31,7 +34,7 @@ class AntigravityProjectTests(unittest.TestCase):
         self.executable = self.directory / "language_server.exe"
 
     def handle(self, payload):
-        return antigravity._handle(self.directory, self.executable, [], payload, project="selected")
+        return antigravity._handle(self.directory, self.executable, [], payload, projects={"selected"})
 
     def test_two_root_chats_need_one_project_and_duplicates_do_not_resend(self):
         def native(exe, method, *args):
@@ -76,11 +79,83 @@ class AntigravityProjectTests(unittest.TestCase):
     def test_a_restart_cannot_change_the_project_of_an_existing_grant(self):
         with patch.object(antigravity, "_native", side_effect=[native_metadata(FIRST), native_metadata(FIRST),
                           native_metadata(FIRST, projectId="another"), native_metadata(FIRST)]):
-            self.assertEqual(antigravity._bind_project(self.directory, self.executable, FIRST), "selected")
-            self.assertEqual(antigravity._bind_project(self.directory, self.executable, FIRST), "selected")
+            self.assertEqual(antigravity._bind_projects(self.directory, self.executable, [FIRST]), {"selected"})
+            self.assertEqual(antigravity._bind_projects(self.directory, self.executable, [FIRST]), {"selected"})
             with self.assertRaisesRegex(ValueError, "changed projects"):
-                antigravity._bind_project(self.directory, self.executable, FIRST)
-            self.assertEqual(antigravity._bind_project(self.directory, self.executable, FIRST), "selected")
+                antigravity._bind_projects(self.directory, self.executable, [FIRST])
+            self.assertEqual(antigravity._bind_projects(self.directory, self.executable, [FIRST]), {"selected"})
+
+    def test_union_authorizes_each_grant_and_rechecks_membership_on_notify(self):
+        projects_by_chat = {FIRST: "a", SECOND: "b", FIXED: "c", SIBLING: "c"}
+
+        def native(exe, method, *args):
+            if method == "get-conversation-metadata":
+                return native_metadata(args[0], projectId=projects_by_chat[args[0]])
+            return {"response": {"accepted": True}}
+
+        with patch.object(antigravity, "_native", side_effect=native) as calls, patch.object(
+                antigravity, "_trace_notice", return_value={"kind": "native_original_session_notice"}):
+            projects = antigravity._bind_projects(self.directory, self.executable, [FIRST, SECOND, FIRST])
+            self.assertEqual(projects, {"a", "b"})
+            self.assertEqual(calls.call_count, 2)
+            for chat in (FIRST, SECOND, FIXED, SIBLING):
+                result = antigravity._handle(self.directory, self.executable, [FIXED],
+                                             {"op": "inspect", "session": chat}, projects=projects)
+                self.assertEqual(result["status"], "out_of_scope" if chat == SIBLING else "ready")
+            # Moving the target between inspect and notify invalidates its project grant.
+            projects_by_chat[SECOND] = "c"
+            for chat in (FIRST, SECOND, FIXED, SIBLING):
+                result = antigravity._handle(self.directory, self.executable, [FIXED], notification(chat), projects=projects)
+                self.assertEqual(result["status"], "admitted" if chat in (FIRST, FIXED) else "out_of_scope")
+            projects_by_chat[SECOND] = "b"
+            kept = antigravity._bind_projects(self.directory, self.executable, [FIRST])
+            self.assertEqual(antigravity._handle(self.directory, self.executable, [], notification(SECOND),
+                                                 projects=kept)["status"], "out_of_scope")
+            self.assertEqual(antigravity._handle(self.directory, self.executable, [], notification(FIRST),
+                                                 projects=kept)["status"], "already_admitted")
+            self.assertEqual([call.args[3] for call in calls.call_args_list if call.args[1] == "send-message"],
+                             [FIRST, FIXED])
+
+    def test_moved_anchor_rejects_the_entire_new_selection_without_partial_pins(self):
+        def bind(anchors, *rows):
+            with patch.object(antigravity, "_native", side_effect=rows):
+                return antigravity._bind_projects(self.directory, self.executable, anchors)
+
+        bind([FIRST], native_metadata(FIRST, projectId="a"))
+        with self.assertRaisesRegex(ValueError, "changed projects"):
+            bind([SECOND, FIRST], native_metadata(SECOND, projectId="b"), native_metadata(FIRST, projectId="moved"))
+        self.assertEqual(bind([FIRST, SECOND], native_metadata(FIRST, projectId="a"),
+                              native_metadata(SECOND, projectId="another")), {"a", "another"})
+
+    def test_cli_starts_one_receiver_for_explicit_mixed_scopes(self):
+        state = self.directory / "state"
+        state.mkdir()
+        (self.directory / ".xdev-install.json").write_text('{"app":"CrossDeviceCollab","schema":1}')
+        bridge = state / "antigravity-native"
+        binding_path = bridge / "binding.json"
+        captured = []
+
+        def check_binding():
+            entry = antigravity._read(binding_path)
+            captured.append(entry)
+            with patch("src.adapters.claude._process", return_value={"same_user": True, "start": entry["process_start"]}):
+                for chat in (FIXED, FIRST, SECOND):
+                    self.assertEqual(antigravity._binding(self.directory, chat), entry)
+
+        with patch.object(antigravity, "ThreadingHTTPServer") as server, patch.object(
+                antigravity, "_native", side_effect=[native_metadata(FIRST), native_metadata(SECOND, projectId="b")]), patch.dict(
+                os.environ, {"ANTIGRAVITY_LS_ADDRESS": "test", "ANTIGRAVITY_CSRF_TOKEN": "test"}):
+            server.return_value.server_port = 10001
+            server.return_value.serve_forever.side_effect = check_binding
+            original_path = sys.path.copy()
+            antigravity.main(["--agentapi", str(self.executable), "--bridge", str(bridge),
+                              "--project-of", FIRST, "--session", FIXED, "--project-of", SECOND])
+            self.assertEqual(sys.path, original_path)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["schema"], antigravity.SCHEMA)
+        self.assertEqual(captured[0]["scope"], "verified_project_roots")
+        self.assertEqual(captured[0]["sessions"], [FIXED])
+        self.assertFalse(binding_path.exists())
 
     def test_first_connection_uses_its_install_root_and_keeps_unowned_paths_intact(self):
         state = self.directory / "state"

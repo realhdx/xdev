@@ -14,7 +14,7 @@ import ssl
 import time
 from urllib.parse import urlsplit
 
-from src.adapters import delivery_contract, sessions
+from src.adapters import delivery_contract, recipe_guidance, sessions
 from src.runtime import messages, transport
 from src.runtime.mail_routes import NotSubmitted
 
@@ -27,6 +27,19 @@ REPORT_SCHEMA = "xdev.delivery-report.v1"
 REPORT_STATUSES = frozenset({"admitted", "queued", "surface_accepted", "not_requested", "already_read", "recalled",
                              "requires_activation", "requires_receiver_binding", "unverified_reply_origin", "unknown"})
 REPORT_PLACEMENTS = frozenset(delivery_contract.SCOPES)
+REPORT_SUBJECT = "xdev delivery report"
+_RECIPE_SUBJECTS = {
+    ("receiver_not_registered", False): "Check receiver registration",
+    ("receiver_not_registered", True): "Check receiver registration before resuming",
+    ("host_contract_changed", False): "Check the host receiver contract",
+    ("host_contract_changed", True): "Check the host receiver contract before resuming",
+    ("profile_unverified", False): "Verify the receiver profile",
+    ("profile_unverified", True): "Verify the receiver profile before resuming",
+    ("recipe_policy_unverified", True): "Check the local receiver policy before resuming",
+    ("placement_not_supported", False): "Check supported delivery modes",
+    ("exact_receipt_pending", False): "Check the original host receipt",
+    ("unclassified_receiver", False): "Inspect the receiver and the last host receipt",
+}
 _PLACEMENT_STATUS = {"current_turn": "admitted", "original_session": "admitted",
                      "next_turn": "queued", "surface": "surface_accepted"}
 
@@ -41,6 +54,26 @@ def valid_progress(status, placement):
 
 def report_id(source_key, message_id):
     return "xdev-report-" + hashlib.sha256(_json([REPORT_SCHEMA, source_key, message_id])).hexdigest()
+
+
+def report_can_diagnose(status, placement):
+    return placement == "unknown" and status in {"unknown", "requires_activation", "requires_receiver_binding"}
+
+
+def _report_subject(detail):
+    public = recipe_guidance.signal(detail)
+    if public:
+        label = _RECIPE_SUBJECTS.get((public["reason"], public["can_retry_after_check"]))
+        if label:
+            return f"{REPORT_SUBJECT} - {label}"
+    return REPORT_SUBJECT
+
+
+def report_signal(subject):
+    for (reason, retry), label in _RECIPE_SUBJECTS.items():
+        if subject == f"{REPORT_SUBJECT} - {label}":
+            return {"reason": reason, "can_retry_after_check": retry}
+    return None
 
 
 def _json(data):
@@ -336,7 +369,11 @@ def _guarded_native(root, notice, mode, spec, *, source):
         result = {"ok": False, "status": "unknown", "outcome": "unknown", "repeat_suppressed": True}
         return _AdmissionConflict(result, awaiting_native_result=True) if state == "reserved" else result
     try:
-        native = sessions.notify(root, notice)
+        # The local call may demand immediate delivery even on a queue-capable letter.
+        if notice.get("client") == "claude" and mode == "send_now":
+            native = sessions.notify(root, notice, selected_mode=mode)
+        else:
+            native = sessions.notify(root, notice)
         scope = delivery_contract.acceptance(native, mode, spec)["scope"]
         final = wake_recovery.native_admission_state(native, mode, scope)
     except Exception:
@@ -383,7 +420,7 @@ def notify_local(root, notice, *, selected_mode=None):
 def _notify_once(root, notice, queue, *, route="relay"):
     # Reserve durably before calling a host. A crash after reservation can
     # leave an unknown outcome; redelivery must not start a second model turn.
-    from src.runtime import wake_recovery
+    from src.runtime import mail_contact, wake_recovery
     spec = sessions.descriptor(notice["client"])
     mode = delivery_contract.select_delivery(spec, notice.get("steer", False), queue, notice.get("idle_only", False))
     with closing(sqlite3.connect(root / "state" / "session-relay.sqlite3", timeout=10)) as db:
@@ -417,6 +454,9 @@ def _notify_once(root, notice, queue, *, route="relay"):
             native = _guarded_native(root, native_notice, mode, spec, source="relay")
             receipt = delivery_contract.acceptance(native, mode, spec)
             result = {"status": native.get("status", "unknown"), "delivery_receipt": receipt}
+            detail = mail_contact.native_recipe_signal(native)
+            if detail and receipt.get("scope") == "unknown":
+                result["recipe_feedback"] = detail
             if native.get("awaiting_native_result"):
                 with db:
                     if row:
@@ -497,8 +537,9 @@ def _report(settings, source, envelope, item):
         status, placement = "unknown", "unknown"
     data = {"schema": REPORT_SCHEMA, "message_id": envelope["id"], "inbox_status": "received",
             "session_status": status, "placement": placement}
+    detail = notice.get("recipe_feedback") if report_can_diagnose(status, placement) else None
     receipt = {"envelope_version": 2, "kind": "receipt", "id": identifier, "reply_to": envelope["id"],
-               "from": settings.local, "to": source, "subject": "xdev delivery report",
+               "from": settings.local, "to": source, "subject": _report_subject(detail),
                "recipient_identity": envelope.get("sender_endpoint"), "text": _json(data).decode("utf-8")}
     # Freeze the first genuine observation before publishing. A lost ACK or
     # crash must replay exactly the same signed receipt, even if a user has

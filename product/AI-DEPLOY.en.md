@@ -2,12 +2,16 @@
 
 **English** | [简体中文](AI-DEPLOY.md)
 
-This guide covers xdev Windows Pair 1.1.2. Choose an assistant that can run PowerShell under the designated user account on each target Windows PC. [Manual installation and everyday use](README.en.md)
+This guide covers xdev Windows Pair 1.1.4. Choose an assistant that can run PowerShell under the designated user account on each target Windows PC. [Manual installation and everyday use](README.en.md)
+
+Use the Windows ZIP and its matching checksum from the [Windows Pair 1.1.4 release](https://github.com/realhdx/xdev/releases/tag/v1.1.4).
+
+After connecting a client, run `xdev help onboard` or call `xdev_help(group="onboard")` to check device identity, tool loading and the return address.
 
 ## A task to give your assistant
 
 ```text
-Download xdev and its checksum from https://github.com/realhdx/xdev/releases/tag/v1.1.2, then follow the included AI deployment guide to install and test it on the Windows devices I specify.
+Download the Windows Pair package and its checksum from https://github.com/realhdx/xdev/releases/tag/v1.1.4, then follow the included AI deployment guide to install or upgrade xdev on the Windows devices I specify and verify the result.
 ```
 
 ## Install or upgrade
@@ -48,7 +52,9 @@ If Copilot CLI still shows six tools after an upgrade, run `inspect` and `apply`
 
 To keep an explicit list in a legacy DSH setup, use `py -3.14 -B deploy/dsh_roots.py --session <ID> --apply`. Repeat `--session` for multiple chats. `--all-existing --apply` includes every existing root chat in the profile. To refresh MCP separately, use `--refresh-mcp`.
 
-**Antigravity conversations.** Set the profile’s `~/.gemini/config/sidecars/xdev-receiver/sidecar.json` to run Python as its `command`. In `args`, enter `-I`, `-B`, the absolute path to `src/adapters/antigravity.py` in the active xdev release, `--bridge`, the absolute path to `state/antigravity-native` under the installation root, `--agentapi`, the absolute path to Antigravity’s `language_server.exe`, then `--project-of` and one existing root chat ID in the selected project. To limit access to individual chats, use `--session` instead and repeat it as needed. Enable `sidecars.xdev-receiver.enabled` in the host profile’s `config.json`, preserving other settings. Project mode verifies the chat ID and project on each delivery. Send a test letter with `--queue`, then verify the read receipt and linked reply by the original ID. [Official Antigravity sidecar configuration](https://antigravity.google/docs/sidecars)
+**Antigravity conversations.** Set the profile’s `~/.gemini/config/sidecars/xdev-receiver/sidecar.json` to run Python as its `command`. After running the Windows Pair 1.1.4 installer, set `args` to `-I`, `-B`, the absolute path to `launch.py` under the installation root, `antigravity-sidecar`, `--bridge`, the absolute path to `state/antigravity-native` under that root, `--agentapi`, the absolute path to the host’s `language_server.exe`, and the receiver scope. Keep each argument in its own array entry. Enable `sidecars.xdev-receiver.enabled` in the host profile’s `config.json`. [Official Antigravity sidecar configuration](https://antigravity.google/docs/sidecars)
+
+Each `--session <chat-id>` selects one chat. Each `--project-of <existing-root-chat-id>` selects host-verified root chats in that project. Repeat or combine these options as needed. When migrating from a version-specific path, switch the launcher, preserve the existing scope and restart the sidecar. To roll back to 1.1.2, restore a scope that version supports (one project or an explicit list of chats). Send a test letter with a subject, `--intent request_reply` and `--queue` to a selected chat. Verify its read receipt and linked reply against the original ID.
 
 ## Verify and hand over
 
@@ -82,7 +88,7 @@ xdev implements device pairing, file and job operations, chat addressing, messag
 
 ### Offline dependencies
 
-xdev's own source uses MPL-2.0. The package root includes the full license in `LICENSE` and the recommended citation in `CITATION.cff`. The 31 upstream Python wheels supplied with Windows Pair 1.1.2 retain their respective licenses. Extract `assets/optional-deps.zip` to find `wheelhouse/`, the per-file SHA-256 manifest and `requirements.lock.txt`. Each wheel is also a ZIP. Inside, `*.dist-info/METADATA` records the version and release details. `*.dist-info/licenses/` and, for some packages, individual source directories contain upstream licenses and notices.
+xdev's own source uses MPL-2.0. The package root includes the full license in `LICENSE` and the recommended citation in `CITATION.cff`. The 31 upstream Python wheels supplied with Windows Pair 1.1.4 retain their respective licenses. Extract `assets/optional-deps.zip` to find `wheelhouse/`, the per-file SHA-256 manifest and `requirements.lock.txt`. Each wheel is also a ZIP. Inside, `*.dist-info/METADATA` records the version and release details. `*.dist-info/licenses/` and, for some packages, individual source directories contain upstream licenses and notices.
 
 | License declared upstream | Package and version |
 | --- | --- |

@@ -1,6 +1,8 @@
 """User-facing, bounded contact checks and control operations."""
 
+from datetime import timedelta
 import sqlite3
+from src.adapters import recipe_guidance
 from src.runtime import mail_contact as contact, messages, outbox, transport
 
 
@@ -198,7 +200,25 @@ def delivery_view(root, identifier, actor, target, submission, previous, recipie
             facts[field] = previous[field]
     verdict = summarize(facts, report=previous.get("report"), observation=observed,
                         linked_reply=linked, addressed=addressed)
+    record = _record(identifier, observed, linked)
+    if record:
+        verdict["record"] = record
     return verdict, linked
+
+
+def _record(identifier, observed, linked):
+    """Times and IDs behind this letter's evidence, kept even when the latest probe failed."""
+    observed = observed or {}
+    record = {}
+    if observed.get("ok") is True and observed.get("id") == identifier and observed.get("scope") == "recipient_mailbox":
+        for field in ("received_at", "withdrawn_at"):
+            if observed.get(field):
+                record[field] = observed[field]
+        if observed.get("read_at") and observed.get("read_scope") == "session":
+            record["read_at"] = observed["read_at"]
+    if linked and linked.get("reply_to") == identifier:
+        record["reply"] = {key: linked[key] for key in ("id", "received_at", "source") if linked.get(key)}
+    return record
 
 
 def handle(root, args):
@@ -301,6 +321,15 @@ def handle(root, args):
         choices = ["retry_same_id"]
     else:
         choices = []
+    if delivery["state"] == "pending_wake":
+        # Only the recipient's own records explain a pending letter. A same-device letter can
+        # show the current retry row; a remote recipient's schedule is not visible from here.
+        if submission.get("transport") == "local" and transport.directory(root).same(details["peer"], origin):
+            from src.runtime import wake_recovery
+            previous["recipient_wake"] = wake_recovery.schedule(root, args.id, route="local") or {"state": "not_found"}
+        declared = contact.declaration(root, actor, target) if actor else None
+        if declared:
+            previous["recipient_declaration"] = declared
     return {**previous, "query_status": previous["status"], "status": delivery["state"], "delivery": delivery,
             "dispatch": details, "recipient_observation": recipient_result, "recipient_checks": checks,
             "linked_reply": linked, "reply_evidence": "linked_reply_received" if linked else "unverified",
@@ -322,19 +351,144 @@ _CONFIRMED = {
 }
 
 
-def _unsent_next(submission):
+def unsupported_mode_guidance(client, reply_to=None, reply_id=None):
+    from src.adapters import sessions
+    from src.adapters.delivery_contract import select_delivery
+    message = "Check the exact address with msg preflight and inspect sender_adapter_modes."
+    if not client or select_delivery(sessions.descriptor(client), queue=True) != "queue":
+        return {"next_action": message}
+    if reply_to and reply_id:
+        return {"next_action": message + " If delayed delivery is acceptable, use retry_args_prefix with the original text. Replace the previous delivery mode and keep the other options.",
+                "retry_args_prefix": ["msg", "reply", reply_to, "--queue", "--id", reply_id]}
+    return {"next_action": message + " If delayed delivery is acceptable, retry this letter with --queue and the same ID."}
+
+
+def _unsent_next(error):
     fixes = {
-        "DELIVERY_MODE_UNSUPPORTED": "Check the exact address with preflight. Compare receiver readiness and sender_adapter_modes. For a ready queue-only adapter, choose --queue only when later delivery fits the task.",
         "RETURN_ENDPOINT_REQUIRED": "Identify the sending chat's callback. For an initial bounded exchange, --wait-reply can receive the response in the calling chat.",
         "REPLY_SOURCE_NOT_FOUND": "Verify the original message ID in the addressed recipient's inbox.",
         "REPLY_ENDPOINT_REQUIRED": "The original letter has no return address. Confirm its author's exact callback before binding a reply route.",
         "REPLY_DESTINATION_MISMATCH": "Resolve the destination against the original letter's saved return address.",
         "MESSAGE_RECALLED": "The original letter was withdrawn. Check its replacement, if supplied.",
     }
-    return fixes.get(submission.get("error_code")) or submission.get("error_message") or "Resolve the reported submission error before retrying."
+    return fixes.get(error, "Resolve the reported submission error before retrying.")
 
 
-def _guide_letter(result, args, *, group_preflight_rejected=False):
+PENDING_WAKE_NEXT = ("This letter is in the recipient mailbox. The latest check did not confirm admission by the "
+                     "original chat. If the recipient still needs to take over, check this ID for later status.")
+_OBSTACLES = {"requires_activation", "requires_receiver_binding"}
+_UNAVAILABLE = {"busy", "maintenance", "quota_limited"}
+REPLAY_DECLARATION = "_replay_declaration"
+
+
+def _declared(result, *, current=None):
+    """Only the recipient's unexpired, time-limited declaration explains a delay; silence explains nothing.
+
+    "expired" was computed when the declaration was read, so its end time is also compared with this
+    result's time. A replayed group copy carries its send-time preflight from the batch journal; that
+    snapshot is history, and only the declaration read for the replay counts.
+    """
+    preflight = {} if result.get("previously_accepted") else (result.get("preflight") or {})
+    declared = current or result.get("recipient_declaration") or preflight.get("declaration") or {}
+    ends = contact._timestamp(declared.get("expires_at_local_bound") or declared.get("expires_at"))
+    as_of = contact._timestamp(result.get("queried_at") or contact.now())
+    if (declared.get("source") != "recipient_declaration" or declared.get("expired") is not False
+            or declared.get("state") not in _UNAVAILABLE
+            or not ends or not as_of or ends <= as_of):
+        return None
+    return {key: declared[key] for key in ("state", "reason", "observed_at", "expires_at", "expires_at_local_bound", "source")
+            if declared.get(key)}
+
+
+def _wake_retry(result, submission, attempt, received, as_of, observed_at):
+    """A retry reported at send time is history. Only a row read now describes the present."""
+    recovery = submission.get("wake_recovery") or {}
+    scheduled = recovery.get("scheduled") if type(recovery.get("scheduled")) is bool else None
+    row = result.get("recipient_wake") or {}
+    current = row.get("state")
+    retry = {"scheduled": scheduled, "as_of": as_of}
+    if scheduled is not None:
+        retry["reported_at"] = attempt.get("observed_at") or observed_at
+        if recovery.get("worker"):
+            retry["worker_at_report"] = recovery["worker"]
+    until = row.get("until")
+    if not until and contact._timestamp(received):
+        from src.runtime.wake_recovery import WINDOW
+        until = (contact._timestamp(received) + timedelta(seconds=WINDOW)).isoformat(timespec="milliseconds")
+    if scheduled or current in {"pending", "claimed"}:
+        retry["until"] = until
+    local_deadline = contact._timestamp(until)
+    if not row and submission.get("transport") != "local":
+        # Sender observation follows recipient arrival; its clock provides a conservative upper bound.
+        from src.runtime.wake_recovery import WINDOW
+        reported = contact._timestamp(attempt.get("observed_at") or observed_at)
+        local_deadline = reported + timedelta(seconds=WINDOW) if reported else None
+    checked = contact._timestamp(as_of)
+    ended = local_deadline and checked and checked >= local_deadline
+    if "until" in retry and ended:
+        retry["state"] = "window_ended"
+    elif current == "pending":
+        retry.update(state="pending", due_at=row.get("due_at"))
+    elif current == "claimed":
+        retry["state"] = "attempt_claimed"
+    elif current == "unverified":
+        retry["state"] = "unknown"
+    elif current not in {None, "not_found"}:
+        retry.update(state="stopped", stop_code=current)
+    elif scheduled:
+        # A missing row is unknown, not "never scheduled": expired rows are deleted.
+        retry["state"] = "unknown" if current == "not_found" else "not_observed"
+    else:
+        retry["state"] = "not_scheduled" if scheduled is False else "not_reported"
+    return retry
+
+
+def _pending_view(result, submission, dispatch):
+    """Inbox, native route, retry and latest check side by side, each with its own time."""
+    identifier = result.get("id")
+    as_of = result.get("queried_at") or contact.now()
+    record = (result.get("delivery") or {}).get("record") or {}
+    attempt = submission.get("native_attempt") or {}
+    report = result.get("report") if isinstance(result.get("report"), dict) else {}
+    observed_at = dispatch.get("submission_observed_at")
+    received = record.get("received_at") or attempt.get("inbox_received_at")
+    inbox = {"status": "received", "received_at": received,
+             "source": ("recipient_mailbox" if record.get("received_at") else "send_result" if received
+                        else "carrier_report" if report.get("inbox_status") == "received" else "submission")}
+    if attempt:
+        route = {key: attempt[key] for key in ("transport", "client", "delivery_mode", "status", "error_code",
+                                               "diagnostic_code", "outcome", "observed_at") if key in attempt}
+    elif report.get("message_id") == identifier and report.get("session_status"):
+        # A strict v1 carrier report holds only codes, without the recipient's observation time.
+        route = {"transport": submission.get("transport"), "client": submission.get("client"),
+                 "status": report["session_status"], "source": "carrier_report", "observed_at": None}
+    else:
+        # Letters recorded before native_attempt existed keep only their summary codes.
+        route = {"transport": submission.get("transport"), "client": submission.get("client"),
+                 "status": contact._code(submission.get("session_status")) or "unknown",
+                 "source": "submission_record", "observed_at": observed_at}
+        if contact._code(submission.get("error_code"), upper=True):
+            route["error_code"] = submission["error_code"]
+    route = {key: value for key, value in route.items() if value is not None or key == "observed_at"}
+    raw = result.get("recipient_observation")
+    if isinstance(raw, dict):
+        checked = raw.get("evidence") or raw
+        verified = (checked.get("ok") is True and checked.get("id") == identifier
+                    and checked.get("scope") == "recipient_mailbox")
+        last = {"kind": "recipient_mailbox", "at": as_of,
+                "result": ("device_read_only" if verified and checked.get("read_scope") == "device"
+                           else "in_mailbox_unread" if verified else "unconfirmed")}
+        if not verified and contact._code(raw.get("status")):
+            last["status"] = raw["status"]
+    else:
+        last = {"kind": "native_attempt", "at": route.get("observed_at"),
+                "result": route.get("status") if route.get("status") != "unknown" else "unconfirmed"}
+    return {"inbox": inbox, "native_route": route,
+            "wake_retry": _wake_retry(result, submission, attempt, received, as_of, observed_at), "last_check": last}
+
+
+def _guide_letter(result, args, *, group_preflight_rejected=False, group_copy=False):
+    current = result.pop(REPLAY_DECLARATION, None)
     state = (result.get("delivery") or {}).get("state")
     identifier = result.get("id")
     if state not in _CONFIRMED or not identifier or result.get("scope") == "recipient_mailbox":
@@ -345,6 +499,11 @@ def _guide_letter(result, args, *, group_preflight_rejected=False):
     intent = result.get("communication_intent") or dispatch.get("intent") or getattr(args, "intent", None)
     guidance = {"confirmed": _CONFIRMED[state]}
     result["follow_up"] = guidance
+    record = (result.get("delivery") or {}).get("record") or {}
+    if state in {"read", "replied"} and record.get("read_at"):
+        guidance["read"] = {"at": record["read_at"], "scope": "session"}
+    if state == "replied" and record.get("reply"):
+        guidance["reply"] = record["reply"]
 
     if state in {"replied", "withdrawn", "mailbox_received"}:
         return
@@ -380,8 +539,16 @@ def _guide_letter(result, args, *, group_preflight_rejected=False):
         guidance["check_receiver_args"] = probe
     if unsent:
         guidance["confirmed"] = "This attempt stopped before mailbox submission."
-        guidance["reason"] = error or submission.get("status")
-        guidance["next"] = _unsent_next(submission)
+        guidance["reason"] = contact._code(error, upper=True) or contact._code(submission.get("status")) or "not_submitted"
+        if error == "DELIVERY_MODE_UNSUPPORTED":
+            parent = getattr(args, "reply_to", None) if not group_copy and getattr(args, "action", None) == "send" else None
+            client = submission.get("client") or (target or {}).get("client")
+            options = unsupported_mode_guidance(client, parent, identifier)
+            guidance["next"] = options["next_action"]
+            if "retry_args_prefix" in options:
+                guidance["retry_args_prefix"] = options["retry_args_prefix"]
+        else:
+            guidance["next"] = _unsent_next(guidance["reason"])
         if error != "MESSAGE_RECALLED" and not group_preflight_rejected:
             guidance["reuse_id"] = identifier
         return
@@ -398,22 +565,24 @@ def _guide_letter(result, args, *, group_preflight_rejected=False):
         guidance["next"] = "Keep the existing queue item. Check this ID later if the task needs a read or reply."
     elif state == "pending_wake":
         native = submission.get("session_status")
-        worker = (submission.get("wake_recovery") or {}).get("worker")
-        if native in {"requires_activation", "requires_receiver_binding"} or error == "SESSION_RECEIVER_NOT_REGISTERED":
-            guidance["reason"] = native if native in {"requires_activation", "requires_receiver_binding"} else error
-        if worker in {"running", "started"}:
-            guidance["next"] = ("The recipient scheduled an automatic native wake for this letter. "
-                                "Check its original ID for admission, reading or a reply. Keep the original copy.")
-        elif "reason" in guidance:
-            guidance["next"] = ("The native receiver reported a binding or activation obstacle. Check this ID for "
-                                "later read evidence, then probe the exact recipient if still pending. Restore only "
-                                "a verified missing binding through the supported receiver; keep the existing letter.")
-        elif submission.get("requested_delivery_mode") in {"queue", "idle_only"}:
-            guidance["next"] = ("Delayed delivery was selected. Host queue acceptance remains unconfirmed. "
-                                "If the task needs attention, check this ID and probe the exact chat if still pending.")
-        else:
-            guidance["next"] = ("If the task needs attention, recheck this ID after a bounded interval. If still "
-                                "pending, probe the exact chat, keeping the existing letter.")
+        # The send result drops the top-level native error; the stored attempt keeps its code.
+        error = (submission.get("native_attempt") or {}).get("error_code") or error
+        if native in _OBSTACLES or error == "SESSION_RECEIVER_NOT_REGISTERED":
+            guidance["reason"] = native if native in _OBSTACLES else error
+        guidance.update(_pending_view(result, submission, dispatch))
+        guidance["next"] = PENDING_WAKE_NEXT
+        if target:
+            diagnostic = result.get("recipe_signal") or (submission.get("native_attempt") or {}).get("recipe_signal")
+            detail = recipe_guidance.sender_feedback(diagnostic, delivery_client, target["session"], identifier)
+            if detail:
+                guidance["recipe_feedback"] = detail
+        declared = _declared(result, current=current)
+        if declared:
+            if group_copy:
+                declared.pop("reason", None)
+            guidance["declaration"] = declared
+            clock = " on its own clock" if declared.get("expires_at_local_bound") else ""
+            guidance["next"] += f" The addressed chat declared itself {declared['state']} until {declared['expires_at']}{clock}."
     elif state == "read":
         guidance["next"] = ("The recipient plans to reply. Check this ID later for the linked reply."
                             if reply == "will_reply" else
@@ -429,6 +598,7 @@ def guide(result, args):
     """Add current guidance to the public result, including each independent group copy."""
     if "deliveries" in result:
         for item in result["deliveries"]:
-            _guide_letter(item, args, group_preflight_rejected=result.get("status") == "group_preflight_rejected")
+            _guide_letter(item, args, group_copy=True,
+                          group_preflight_rejected=result.get("status") == "group_preflight_rejected")
     else:
         _guide_letter(result, args)

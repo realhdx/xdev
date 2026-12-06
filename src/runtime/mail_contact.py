@@ -4,9 +4,10 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 
-from src.adapters import sessions
+from src.adapters import recipe_guidance, sessions
 from src.runtime import messages, outbox, transport
 
 
@@ -127,7 +128,11 @@ def cached(root, target, *, actor=None, refresh=None, earliest_sample=None):
     reference = datetime.now(timezone.utc)
     source_stamp = _timestamp(result.get("observed_at"))
     window_start = _timestamp(result.get("sample_window_start"))
-    stamp = window_start or source_stamp
+    stamp = window_start
+    if stamp is None and source_stamp:
+        directory = transport.directory(root)
+        if directory.same(target["device"], directory.node):
+            stamp = source_stamp
     age = (reference - stamp).total_seconds() if stamp else None
     reported = result.get("declaration")
     if reported:
@@ -136,14 +141,22 @@ def cached(root, target, *, actor=None, refresh=None, earliest_sample=None):
             # Both timestamps came from the peer's clock. Compare the remaining validity
             # to a local upper bound on transit plus cache age, even across clock skew.
             reported["expired"] = age < 0 or age >= (expires - source_stamp).total_seconds()
-        else:
+            reported["expires_at_local_bound"] = (window_start + (expires - source_stamp)).isoformat()
+        elif stamp is not None:
             reported["expired"] = expires is None or expires <= reference
+        elif expires and source_stamp and expires <= source_stamp:
+            # The recipient had already observed expiration on its own clock.
+            reported["expired"] = True
+        else:
+            # Old caches and relay responses may have no local request time. Preserve
+            # the reported declaration as history without treating it as current.
+            result["last_declaration"] = result.pop("declaration")
     stale = age is None or not 0 <= age <= 60
     return {**result, "status": "observed" if row and refresh else "cached" if row else "unknown",
             "host_state": result["host_state"] if not stale and result.get("host_state") in {"idle", "busy"} else "unknown",
             "last_host_state": result.get("host_state", "unknown"), "host_observation_stale": stale,
             "observation_age_seconds": None if age is None else round(age, 1),
-            "age_basis": "local_request_upper_bound" if window_start else "source_clock",
+            "age_basis": "local_request_upper_bound" if window_start else "source_clock" if stamp else "unknown",
             "model_calls": 0}
 
 
@@ -159,9 +172,71 @@ def before_send(root, envelope, intent):
             raise ValueError("The message ID already belongs to another exchange or intent.")
 
 
+def _code(value, *, upper=False):
+    pattern = r"[A-Z][A-Z0-9_]{0,63}" if upper else r"[a-z][a-z0-9_]{0,63}"
+    return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
+
+
+def native_recipe_signal(native):
+    public = recipe_guidance.signal(native.get("recipe_feedback"))
+    if public:
+        return public
+    if native.get("status") in ("unknown", "binding_unverified") and any(
+            native.get(field) is True for field in ("send_attempted", "submitted", "native_write_confirmed")):
+        return {"reason": "unclassified_receiver", "can_retry_after_check": False}
+    return None
+
+
+def native_attempt(result, observed_at=None):
+    """Body-free record of one send's native attempt: route, stable codes, proven outcome and times.
+
+    Built from session_notification, which still holds the adapter's full return. Only defined
+    codes are copied; messages, next steps and local paths stay in that per-channel record.
+    """
+    native = result.get("session_notification")
+    if not isinstance(native, dict) or native.get("status") == "not_attempted":
+        return None
+    from src.runtime import wake_recovery
+    scope = (result.get("delivery_receipt") or {}).get("scope", "unknown")
+    admission = wake_recovery.native_admission_state(native, result.get("requested_delivery_mode"), scope)
+    client = result.get("client")
+    received = ((result.get("inbox_delivery") or {}).get("message") or {}).get("received_at")
+    record = {"transport": _code(result.get("transport")),
+              "client": client if isinstance(client, str) and 0 < len(client) <= 64 else None,
+              "delivery_mode": _code(result.get("delivery_mode")),
+              "inbox_received_at": received if _timestamp(received) else None,
+              "status": _code(native.get("status")) or "unknown",
+              "error_code": _code(native.get("error_code"), upper=True),
+              "diagnostic_code": _code(native.get("diagnostic_code")),
+              "outcome": {"accepted": "accepted", "not_submitted": "refused_before_write"}.get(admission, "unconfirmed"),
+              # A native attempt follows a confirmed inbox copy; host placement is proven only on acceptance.
+              "stage": scope if admission == "accepted" else "mailbox",
+              "observed_at": observed_at or now()}
+    if scope == "unknown":
+        record["recipe_signal"] = native_recipe_signal(native)
+    return {key: value for key, value in record.items() if value is not None}
+
+
+def declaration(root, actor, target):
+    """The addressed chat's latest availability declaration known on this device, or None."""
+    if not target:
+        return None
+    if transport.directory(root).same(target.get("device"), transport.node(root)):
+        with closing(database(root)) as db:
+            row = db.execute("SELECT * FROM presence WHERE address=?", (address_key(root, target),)).fetchone()
+        if not row:
+            return None
+        expires = _timestamp(row["expires"])
+        return {"state": row["state"], "source": "recipient_declaration", "reason": row["note"],
+                "observed_at": row["observed"], "expires_at": row["expires"],
+                "expired": expires is None or expires <= datetime.now(timezone.utc)}
+    return cached(root, target, actor=actor).get("declaration")
+
+
 def after_send(root, identifier, result):
     fields = ("transport", "status", "inbox_status", "session_status", "session_accepted",
-              "current_turn_accepted", "return_channel", "error_code", "requested_delivery_mode", "client")
+              "current_turn_accepted", "return_channel", "error_code", "requested_delivery_mode", "client",
+              "native_attempt")
     evidence = {k: result[k] for k in fields if k in result}
     if result.get("wake_recovery"):
         evidence["wake_recovery"] = result["wake_recovery"]
@@ -173,7 +248,7 @@ def after_send(root, identifier, result):
         if previous and previous["submitted"]:
             saved = json.loads(previous["submitted"])
             if result.get("route_reused"):
-                for field in ("requested_delivery_mode", "client", "wake_recovery"):
+                for field in ("requested_delivery_mode", "client", "wake_recovery", "native_attempt"):
                     if field in saved:
                         evidence.setdefault(field, saved[field])
             # Failed retries cannot erase an earlier acknowledgement for this exact ID.

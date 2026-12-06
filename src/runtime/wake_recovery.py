@@ -1,7 +1,7 @@
 """Recover a definitely missed native wake on the receiving device, using the original letter."""
 
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -213,7 +213,7 @@ def remember(root, notice, native, *, route, peer=None, admission_conflict=False
         return _result(identifier, "unverified")
 
 
-def _ready(root, notice):
+def _ready(root, notice, *, item=None):
     """Can the authorized adapter attempt this exact address? Its native result proves placement."""
     client, session = notice["client"], notice["session"]
     if client == "codex":
@@ -226,7 +226,12 @@ def _ready(root, notice):
         return bool(official_channel._available_receiver(root, official_channel._base(root, app), app, session))
     if client == "claude":
         from src.adapters import claude
-        return bool(claude._select_home(notice.get("claude_home"), session)[1])
+        profile = notice.get("claude_home")
+        if item is None and notice.get("id") and not profile:
+            item = messages.handle(root, "wait", {"id": notice["id"], "timeout": 0}).get("message")
+        queue = claude.channel_eligible(item, session, profile)
+        return claude.route_readiness(root, session, profile, allow_queue=queue,
+                                     in_delivery_process=True)["state"] == "ready"
     if client == "workbuddy":
         from src.adapters import workbuddy
         return workbuddy.receiver_ready(root, session)
@@ -299,6 +304,29 @@ def observation(root, identifier):
     return {}
 
 
+def schedule(root, identifier, *, route):
+    """Read-only, body-free retry row for one letter on this device, or None.
+
+    None stays unknown: expired rows are deleted, and older processes did not keep them.
+    The caller verifies that the asking chat wrote this letter before exposing the row.
+    """
+    try:
+        path = _path(root)
+        if not path.is_file():
+            return None
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wakes'").fetchone():
+                return None
+            row = db.execute("SELECT state,due,expires FROM wakes WHERE id=? AND route=?", (identifier, route)).fetchone()
+        if row is None:
+            return None
+        return {"state": row[0], "due_at": datetime.fromtimestamp(row[1], timezone.utc).isoformat(timespec="milliseconds"),
+                "until": datetime.fromtimestamp(row[2], timezone.utc).isoformat(timespec="milliseconds")}
+    except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
+        # A failed diagnostic lookup must not invalidate the existing mailbox receipt.
+        return {"state": "unverified"}
+
+
 def _recover(root, row, allows):
     identifier, route, peer = row["id"], row["route"], row["peer"]
     notice = json.loads(row["notice"])
@@ -312,7 +340,7 @@ def _recover(root, row, allows):
         # Match the side effects of the original route under its *current* policy.
         if route == "local" or (allows is not None and allows(peer, item["recipient_endpoint"])):
             try:
-                ready = _ready(root, notice)
+                ready = _ready(root, notice, item=item)
             except (OSError, ValueError, RuntimeError, TimeoutError):
                 ready = False
     if ready:
@@ -345,12 +373,16 @@ def _recover(root, row, allows):
         token, admission = reserve_admission(root, identifier, source="recovery")
         if token:
             item, stop = _stored(root, notice, route, peer)
-            if stop or (route != "local" and not allows(peer, item["recipient_endpoint"])):
+            if not stop and route != "local" and not allows(peer, item["recipient_endpoint"]):
+                stop = "authorization_revoked"
+            if not stop and row["expires"] <= _now():
+                stop = "expired"
+            if stop:
                 finish_admission(root, identifier, token, "not_submitted")
                 with closing(_open(root)) as db, db:
                     db.execute("UPDATE wakes SET state=? WHERE id=? AND state='claimed'",
-                               (stop or "authorization_revoked", identifier))
-                return _result(identifier, stop or "authorization_revoked")
+                               (stop, identifier))
+                return _result(identifier, stop)
             try:
                 native = sessions.notify(root, native_notice)
             except Exception:
@@ -368,6 +400,8 @@ def _recover(root, row, allows):
                   "reserved": "pending", "unknown": "wake_unconfirmed"}[admission]
         result = _result(identifier, status, native={"status": native_status},
                          delivery_receipt={"scope": scope, "requested_mode": mode})
+        if token and native.get("recipe_state") == "history_unavailable":
+            result["recipe_state"] = "history_unavailable"
     except Exception:
         result = _result(identifier, "wake_unconfirmed")
     with closing(_open(root)) as db, db:

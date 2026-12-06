@@ -219,6 +219,13 @@ class ProductPackageTests(unittest.TestCase):
         old, new = "1.1.0-preview.9", "1.1.0-preview.10"
         self.assertEqual(verify.runtime_filenames(new) - verify.runtime_filenames(old), {"src/runtime/github_demand.py"})
 
+    def test_recipe_history_preserves_early_review_inventories(self):
+        previous = verify.runtime_filenames("1.1.4-review.3")
+        for version in ("1.1.4-review.1", "1.1.4-review.2", "1.1.4-review.3+private-build"):
+            self.assertEqual(verify.runtime_filenames(version), previous)
+        for version in ("1.1.4-review.4", "1.1.4", "1.1.5"):
+            self.assertEqual(verify.runtime_filenames(version), previous | {"src/adapters/recipe_history.py"})
+
     def test_host_arrival_protocol_enters_preview_eleven(self):
         added = verify.runtime_filenames("1.1.0-preview.11") - verify.runtime_filenames("1.1.0-preview.10")
         self.assertEqual(added, {"src/adapters/mail_arrival.py", "src/adapters/mail_arrival_stdio.py"})

@@ -13,6 +13,8 @@ py -3.14 -B -m unittest discover -s product
 
 These tests use temporary directories and simulated peers. To verify SSH between two PCs, check that a client has loaded xdev, or confirm delivery in a specific existing chat, follow the [installation and user guide](product/README.en.md).
 
+To add an AI client, see [Connecting an existing chat](design/client-adapters.md#english).
+
 ## Build the Windows installer archive
 
 Run the following PowerShell commands from the repository root. The download step needs access to PyPI. Once the dependencies are available locally, both building and installation can run offline. The [dependency manifest](dependencies/windows-x64-cp314/bundle-manifest.json) lists the name, version, filename and source for each dependency.

@@ -37,6 +37,9 @@ class KitFixture:
             "cfg = json.loads((Path(os.environ['XDEV_HOME'])/'config.json').read_text(encoding='utf-8-sig'))\n"
             f"print(json.dumps({{'version': {version!r}, 'device': cfg['device'], 'variant': {variant!r}}}))\n",
             encoding="utf-8")
+        (source / "src/adapters/antigravity.py").write_text(
+            "import json, sys\n"
+            f"print(json.dumps([{version!r}, sys.argv[1:]]))\n", encoding="utf-8")
         filenames = verify.package_filenames(version)
         for name in filenames:
             path = package / name
@@ -67,6 +70,20 @@ class ProductInstallTests(KitFixture, unittest.TestCase):
         self.assertEqual(data["ok"], ok, data)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
         return data
+
+    def test_sidecar_launcher_follows_upgrade_and_rollback_with_same_scope(self):
+        first, second = self.kit("1.0.0"), self.kit("1.0.1")
+        settings = ["--bridge", str(self.root / "state" / "antigravity-native"),
+                    "--agentapi", str(self.base / "host tools" / "language_server.exe"),
+                    "--session", "11111111-1111-4111-8111-111111111111"]
+        command = [sys.executable, "-I", "-B", "-X", "utf8", str(self.root / "launch.py"),
+                   "antigravity-sidecar", *settings]
+        for kit, action, version in ((first, "install", "1.0.0"), (second, "upgrade", "1.0.1"),
+                                     (second, "rollback", "1.0.0")):
+            with self.subTest(action=action):
+                self.run_cli(kit, action, *([] if action == "rollback" else ["--cli-only"]))
+                output = subprocess.check_output(command, cwd=self.base, encoding="utf-8", timeout=10)
+                self.assertEqual(json.loads(output), [version, settings])
 
     def test_standard_dsh_upgrade_and_rollback_reuse_deps_with_node_companion(self):
         first, second = self.kit("1.0.0"), self.kit("1.0.1")

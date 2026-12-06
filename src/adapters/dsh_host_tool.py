@@ -14,13 +14,11 @@ def dispatch(request, root):
     if not isinstance(request, dict) or set(request) != {"session", "action", "arguments"}:
         raise ValueError("Invalid native tool request")
     action, arguments = request["action"], request["arguments"]
-    from src.cli.contact import ACTIONS
-    if action not in ACTIONS | {"send", "forward", "reply", "read", "whoami", "inbox", "list", "wait", "receipt", "bind"}:
-        raise ValueError("Invalid mailbox action")
     if not isinstance(arguments, list) or not all(isinstance(arg, str) for arg in arguments):
         raise ValueError("Pass each CLI argument as a separate string")
+    argv = inprocess_cli.mailbox_argv(action, arguments)
     with caller_context.bind_dsh(request["session"]):
-        return inprocess_cli.invoke(["msg", action, *arguments], root=root)
+        return inprocess_cli.invoke(argv, root=root)
 
 
 def main():

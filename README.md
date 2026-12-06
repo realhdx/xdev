@@ -29,11 +29,15 @@ Linux 上的程序也能用 Linux Mail（预览版）和配对的 Windows 电脑
 
 支持本地 MCP 或本机命令的 AI 工具可以主动使用 xdev。对于尚无内置适配的应用，获准的助手可以先通过可读写的聊天界面完成交接。如果应用还提供按 ID 查找和通知原聊天的接口，助手可以把这些接口配成模板，让后续来信按地址直达。
 
+宿主升级后，xdev 可以继续核对同一封信。支持学习的接收器凭原聊天的接纳记录记住新方案，并按配置保留最近用过的旧方案。当前覆盖 Claude 的已登记官方队列入口和 Antigravity 的延迟回执。发件方也能看到需要检查哪一端。[排查与历史管理](product/CLIENTS.md#接收器有变化时)
+
 - **内置适配已覆盖部分主流 AI 客户端。** Codex、DeepSeek Harness、OpenCode 和受支持的 Claude Desktop 引擎都已实测，指定聊天能收信并沿原信回复。能否唤醒空闲聊天、在忙时插话或排到下一轮，取决于具体接收方式。[各客户端的收信方式](product/README.md#哪些客户端能接收原聊天通知)
 - **自建模板可适配提供会话接口的新应用和新版本。** 助手可以从获准读取的网页查阅接口文档，把查找和投递工具及其字段填进模板。若服务已声明这两项能力，也可授权 xdev 自动匹配。用 `xdev ai --discover --client <应用> --session <聊天ID>` 核对原聊天，再试寄一封信并核对回信。这份配置可供同一应用的其他聊天复用。[自建模板与验证示例](design/host-discovery.md#中文)
 - **界面转交支持没有专用适配的聊天应用。** 获准的助手只要能认准目标聊天、提交消息并读回回答，就可以代为转交。它将问题连同原信编号递进去，核对答复后，以自己的身份沿原信回复并注明来源。Gemini 和豆包网页版已这样完成往返。[怎样转交](product/README.md#哪些客户端能接收原聊天通知) · [客户端实测](product/CLIENTS.md#工具显示已连接聊天还是用不了)
 
 ## 开始使用
+
+第一次安装可选下方的手动或 AI 安装路径。已有 xdev 时，可用 `xdev help onboard zh` 查看接入步骤，或用 `xdev help choose zh` 选择本机、跨设备或界面工具。支持 MCP 的聊天也可以向 `xdev_help` 查询同一份指南。
 
 ### Linux Mail
 
@@ -41,11 +45,11 @@ Linux Mail `1.1.1-preview.1` 使用 Python 3，可通过已有的 SSH 配对与 
 
 ### Windows Pair
 
-正式版需要 Windows x64、64 位 CPython 3.14 和 Windows PowerShell。安装方式二选一。
+Windows Pair 1.1.4 需要 Windows x64、64 位 CPython 3.14 和 Windows PowerShell。安装方式二选一。
 
 | 自己安装 | 交给 AI 安装 |
 | --- | --- |
-| 下载 [Windows Pair 1.1.2](https://github.com/realhdx/xdev/releases/tag/v1.1.2) 的 ZIP 安装包和同名的 `.sha256` 校验文件，按[安装手册](product/README.md)操作。如需在多台设备上安装，各设备使用同一份安装包。 | 把下面这句话发给能操作目标电脑的 AI。它会自行下载、安装并验证。[AI 部署指南](product/AI-DEPLOY.md) |
+| 下载 [公开发行版](https://github.com/realhdx/xdev/releases) 的 ZIP 安装包和同名的 `.sha256` 校验文件，按[安装手册](product/README.md)操作。如需在多台设备上安装，各设备使用同一份安装包。 | 把下面这句话发给能操作目标电脑的 AI。它会自行下载、安装并验证。[AI 部署指南](product/AI-DEPLOY.md) |
 
 ```text
 请从 https://github.com/realhdx/xdev/releases 下载最新正式版 xdev Windows Pair，按包内 AI 部署指南在我指定的 Windows 设备上安装并验证。
@@ -82,6 +86,8 @@ $peer = '实验室'
 用 `xdev file read` 按行读取对端已有的文本记录，或用 `xdev exec` 调用客户端自己的导出命令。例如，OpenCode 的 `opencode export <聊天ID>` 会以 JSON 输出该聊天的记录。
 
 ## 版本更新
+
+**Windows Pair 1.1.4** 更清楚地说明了信件入箱后的去向。沿原信编号可查原聊天是否已接纳、读信或回信。群发时，每位收件人的进展单独显示。
 
 [所有发行版及下载](https://github.com/realhdx/xdev/releases) · [Windows Pair 更新说明](product/RELEASE-NOTES.md) · [历次版本记录](product/CHANGELOG.md)
 

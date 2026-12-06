@@ -484,7 +484,7 @@ def _stored_message(db, identifier):
     return db.execute(_SELECT_MESSAGES + " WHERE m.id = ?", (identifier,)).fetchone()
 
 
-def bind_reply_endpoint(root, identifier, endpoint, *, recipient_endpoint=None):
+def bind_reply_endpoint(root, identifier, endpoint, *, recipient_endpoint=None, queue_default=False):
     """CAS-add explicit local routing annotations to an existing received message.
 
     This function is deliberately not a wire action: an untrusted message cannot
@@ -502,6 +502,10 @@ def bind_reply_endpoint(root, identifier, endpoint, *, recipient_endpoint=None):
         row = _stored_message(db, identifier)
         if row is None:
             raise ValueError(f"no received message with id {identifier}")
+        if queue_default:
+            recorded = row["reply_endpoint"] or row["bound_reply_endpoint"]
+            if recorded is None or json.loads(recorded).get("delivery") == "queue":
+                reply_wire = _encoded_endpoint({**addresses["reply_endpoint"], "delivery": "queue"})
         if recipient_endpoint is not None and not _same_device(recipient_endpoint["device"], row["recipient"], root):
             raise ValueError("recipient_endpoint device must match the message recipient")
         if (recipient_endpoint is not None and row["recipient_identity"] is not None
@@ -649,13 +653,19 @@ def _deliver(root, payload):
     return result
 
 
+def conflicting_letter_id(identifier, reason):
+    slot = identifier if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", identifier) else "<original-id>"
+    return ValueError(f"{reason}. Check the existing letter with msg status {slot} before changing its return "
+                      "address or sending again. Use an explicit new --id only for an intentionally separate letter.")
+
+
 def _check_replay(db, stored, incoming, root):
     # An old client can retry an anonymous message across upgrades. Version and
     # evidence describe the initial write. Neither can rewrite who authored it.
     from src.runtime.correspondence import plan_group
     if (incoming["communication_intent"] is not None and stored["communication_intent"] is not None
             and stored["communication_intent"] != incoming["communication_intent"]):
-        raise ValueError(f"message id {incoming['id']} already exists with different communication intent")
+        raise conflicting_letter_id(incoming["id"], f"message id {incoming['id']} already exists with different communication intent")
     if stored["withdrawn_at"]:
         from src.runtime.mail_lifecycle import removed_digest
         original_subject = incoming["subject"]
@@ -663,14 +673,14 @@ def _check_replay(db, stored, incoming, root):
             # An old untitled letter may be retried with its generated headline. Verify the
             # erased original first, then let the normal subject compatibility rules below run.
             if stored["withdrawn_digest"] != removed_digest({**incoming, "subject": None}):
-                raise ValueError(f"message id {incoming['id']} already exists with different content")
+                raise conflicting_letter_id(incoming["id"], f"message id {incoming['id']} already exists with different content")
             original_subject = None
         stored = {**dict(stored), "text": incoming["text"], "letter_attachment": incoming["letter_attachment"],
                   "subject": original_subject}
     elif "archive_digest" in stored.keys() and stored["archive_digest"]:
         from src.runtime.mail_retention import content_digest
         if content_digest(incoming["text"], incoming["letter_attachment"]) != stored["archive_digest"]:
-            raise ValueError(f"message id {incoming['id']} already exists with different content")
+            raise conflicting_letter_id(incoming["id"], f"message id {incoming['id']} already exists with different content")
         stored = {**dict(stored), "text": incoming["text"], "letter_attachment": incoming["letter_attachment"]}
     keys = ("id", "text", "reply_to", "kind", "letter_attachment")
     def same_endpoint(a, b):
@@ -699,7 +709,7 @@ def _check_replay(db, stored, incoming, root):
                     parent = db.execute("SELECT subject, text FROM messages WHERE id = ?", (stored["reply_to"],)).fetchone()
                     if parent and incoming["subject"] == (parent["subject"] or preview_subject(parent["text"])):
                         return
-    raise ValueError(f"message id {incoming['id']} already exists with different content")
+    raise conflicting_letter_id(incoming["id"], f"message id {incoming['id']} already exists with different content")
 
 
 def _query(root, payload, limit, *, summarize_attachments=False, notices=False, watermark=False):

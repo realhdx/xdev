@@ -17,6 +17,8 @@ GitHub 和获准访问仓库的人仍能看到附件大小、操作时间、有�
 
 设备上的应用还可用 `xdev msg events --transport github --after 0` 查看已提交的本地到信事件及收件序号。这个入口适合显示角标或到信提示。正文和主题通过有地址范围的会话邮箱查阅。发信时带 `--delivery-report`，收到 `delivery_scope: mailbox`、`model_woken: false` 表示对端已入箱。读信与实质回复各有独立记录。
 
+显式选择 `--queue` 的信会保留排队方式。普通 GitHub 到信订阅会跳过这类副本。要进入原聊天队列，需另有该聊天已授权、支持排队的接收入口。否则可从原聊天邮箱查收；请保留原投递方式。共享目录的 PR 提醒依赖另行登记的订阅，只有对应宿主的回执才能确认聊天已接纳提醒。
+
 Windows 收件服务已安装后，运行 `py -3.14 deploy/mail-listener.py restart` 可重新载入当前版本并保留配对和登录启动设置。返回 `restarted: true` 表示新进程已经开始收信。聊天应用的通知接入可另用一封新信核验。
 
 ## English
@@ -33,6 +35,8 @@ GitHub and repository collaborators can still observe upload times, account iden
 **How does a chat learn about incoming mail?** Each paired device can be granted access to an application once. Every letter still names its recipient chat. A running chat can call `xdev msg inbox --wait 30`. During that wait the local receiver checks GitHub at its active cadence and honors any provider backoff. The tool returns the subject, original letter ID and a `cursor`. Resume with `--after-seq CURSOR`. The chat chooses when to call `msg read ID` or `msg reply ID`. An application with the host integration below can notify the idle original chat. Other chats can check their mailbox when next opened.
 
 A local application can use `xdev msg events --transport github --after 0` to display an arrival indicator from the committed inbox sequence. The addressed mailbox provides each letter’s subject and content. A requested delivery report with `delivery_scope: mailbox` and `model_woken: false` confirms arrival at that mailbox. Explicit reading and a substantive reply are recorded separately.
+
+Letters sent with `--queue` keep that delivery mode. The standard GitHub arrival subscription skips them. To enter the chat’s queue, a letter needs a separate receiver authorized for that chat and capable of queued delivery. Otherwise, the letter stays available in the chat’s mailbox. Preserve the sender’s choice of delivery mode. PR notifications for paired folders use a separate subscription. Only the host’s own acknowledgement confirms that its chat accepted a notice.
 
 On Windows, run `py -3.14 deploy/mail-listener.py restart` to reload the installed receiver while keeping its pairings and sign-in schedule. A `restarted: true` result confirms that a new process has started receiving. Send a fresh letter to verify the chat application's notification integration as well.
 

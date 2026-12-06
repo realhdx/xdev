@@ -13,6 +13,8 @@ py -3.14 -B -m unittest discover -s product
 
 上述测试使用临时目录和模拟的通信对端。双机 SSH、实际客户端加载和指定原聊天收信可按[产品手册](product/README.md)另行验收。
 
+新增 AI 客户端时，参阅[适配器开发与验收指南](design/client-adapters.md#中文)。
+
 ## 构建 Windows 安装包
 
 在仓库根目录运行以下 PowerShell 命令。下载步骤需要访问 PyPI；准备好依赖后，构建和安装都可离线进行。各项目的名称、版本、文件名与来源列在[依赖清单](dependencies/windows-x64-cp314/bundle-manifest.json)。

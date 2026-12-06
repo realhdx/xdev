@@ -29,11 +29,15 @@ Say an assistant on your laptop reads data from a web page, sends the file to a 
 
 AI tools with local MCP support or permission to run local commands can use xdev. An app without a built-in adapter can take part in a first handoff through its interface. If it also exposes tools to find and notify an existing chat by ID, a reusable template can deliver future letters by address.
 
+When a host changes, xdev can follow the same letter, learn from a verified receipt in its original chat and retain recently used alternatives for that configuration. This applies to Claude’s registered official queue and to Antigravity hosts that take longer to acknowledge a letter. The sender can see which end needs attention. [Checking a receiver and its history](product/CLIENTS.en.md#when-a-receiver-changes)
+
 - **Built-in adapters cover several widely used AI clients.** In tests with Codex, DeepSeek Harness, OpenCode and supported Claude Desktop engines, the addressed chat received a letter and replied to it. The receiving app determines whether a letter can wake an idle chat, reach it during a turn or queue for the next one. [How each client receives mail](product/README.en.md#which-clients-can-notify-an-existing-chat)
 - **Custom templates extend support to new apps and versions that expose a chat API.** An assistant can read the app’s API documentation in an authorized tab, then map the lookup and delivery tools and their fields. If the service declares those roles, you can authorize xdev to match them automatically. Check the target with `xdev ai --discover --client <app> --session <chat-id>`, then exchange a test letter. Other chats in the same app can reuse that configuration. [Template and verification example](design/host-discovery.md#english)
 - **Interface relays can reach chats without a dedicated adapter.** An authorized assistant needs to identify the chat, submit the question with its letter ID and read back the answer in that same chat. It then replies to the original letter under its own name and credits the source chat. Gemini and Doubao web chats have completed round trips this way. [How to relay a letter](product/README.en.md#which-clients-can-notify-an-existing-chat) · [Tested clients](product/CLIENTS.en.md#the-client-shows-a-connection-but-the-chat-cannot-use-it)
 
 ## Getting started
+
+For a first install, choose the manual or AI-assisted path below. Once xdev is installed, use `xdev help onboard` to connect a client, or `xdev help choose` to pick a local, cross-device or interface tool. MCP chats can request the same guides from `xdev_help`.
 
 ### Linux Mail
 
@@ -41,11 +45,11 @@ Linux Mail `1.1.1-preview.1` uses Python 3 and an existing SSH pairing to exchan
 
 ### Windows Pair
 
-The stable release requires Windows x64, 64-bit CPython 3.14 and Windows PowerShell. Choose either installation method.
+Windows Pair 1.1.4 requires Windows x64, 64-bit CPython 3.14 and Windows PowerShell. Choose either installation method.
 
 | Install it yourself | Have an AI install it |
 | --- | --- |
-| Download the ZIP and its matching `.sha256` file from [Windows Pair 1.1.2](https://github.com/realhdx/xdev/releases/tag/v1.1.2). Follow the [installation guide](product/README.en.md). For multiple devices, use the same ZIP on each. | Paste the prompt below into an AI chat that can operate your PCs. The assistant downloads the package, installs xdev and verifies the setup. [AI deployment guide](product/AI-DEPLOY.en.md) |
+| Download the ZIP and its matching `.sha256` file from [published releases](https://github.com/realhdx/xdev/releases). Follow the [installation guide](product/README.en.md). For multiple devices, use the same ZIP on each. | Paste the prompt below into an AI chat that can operate your PCs. The assistant downloads the package, installs xdev and verifies the setup. [AI deployment guide](product/AI-DEPLOY.en.md) |
 
 ```text
 Download the latest stable Windows Pair package from https://github.com/realhdx/xdev/releases and follow its AI deployment guide to install and verify xdev on the Windows devices I specify.
@@ -82,6 +86,8 @@ To check the count independently, retrieve the file from the same device. Reuse 
 Use `xdev file read` to read a range of lines from an existing transcript on the other PC, or use `xdev exec` to run the client’s own export command. For example, OpenCode’s `opencode export <chat-id>` returns the chat as JSON.
 
 ## Version updates
+
+**Windows Pair 1.1.4** makes it easier to tell what happened to a letter after it reached the mailbox. Follow its original ID to see whether the chat accepted it, read it or replied. Group sends show progress for each recipient.
 
 [All releases and downloads](https://github.com/realhdx/xdev/releases) · [Windows Pair release notes](product/RELEASE-NOTES.en.md) · [Changelog](product/CHANGELOG.en.md)
 

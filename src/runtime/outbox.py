@@ -12,13 +12,40 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _canonical(root, envelope):
+    result = {**envelope, **messages.address_fields(envelope, transport.directory(root).identity_key)}
+    result.pop("sender_identity_source", None)
+    return result
+
+
+def matches_previous_callback(root, envelope, previous_callback):
+    """Match the old implicit callback for a replay. Normal delivery still validates the full letter."""
+    directory = transport.directory(root)
+    local = directory.same(envelope["to"], directory.node)
+    path = root / "state" / ("messages.sqlite3" if local else "sent-mail.sqlite3")
+    if not path.is_file():
+        return False
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        table = "messages" if local else "sent"
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            return False
+        if local:
+            row = db.execute("SELECT reply_endpoint FROM messages WHERE id=?", (envelope["id"],)).fetchone()
+            return bool(row and row[0] and messages.mapped_endpoint(json.loads(row[0]), directory.identity_key)
+                        == messages.mapped_endpoint(previous_callback, directory.identity_key))
+        row = db.execute("SELECT digest FROM sent WHERE id=?", (envelope["id"],)).fetchone()
+    if row:
+        candidate = _canonical(root, {**envelope, "reply_endpoint": previous_callback})
+        return row[0] == hashlib.sha256(_json(candidate).encode("utf-8")).hexdigest()
+    return False
+
+
 def remember(root, envelope, *, delivery_report=False, automatic_report=False):
     """Register a locally initiated exchange before publication can race its reply."""
     directory = transport.directory(root)
     if not directory.same(envelope.get("from"), directory.node):
         raise ValueError("An outgoing letter must originate from this device")
-    canonical = {**envelope, **messages.address_fields(envelope, directory.identity_key)}
-    canonical.pop("sender_identity_source", None)
+    canonical = _canonical(root, envelope)
     expected = messages.normalize_participant(canonical.get("recipient_identity"))
     callback = canonical.get("reply_endpoint") or {}
     callback = (messages.normalize_participant(callback) if callback.get("client")
@@ -36,7 +63,7 @@ def remember(root, envelope, *, delivery_report=False, automatic_report=False):
             # Preview.3 included the optional carrier report in the letter identity.
             old_wire = _json({**canonical, "delivery_report_requested": True}).encode("utf-8")
             if previous != hashlib.sha256(old_wire).hexdigest():
-                raise ValueError("This outgoing message ID already identifies a different letter")
+                raise messages.conflicting_letter_id(envelope["id"], "This outgoing message ID already identifies a different letter")
             db.execute("UPDATE sent SET digest=? WHERE id=?", (checksum, envelope["id"]))
         db.execute("""CREATE TABLE IF NOT EXISTS report_requests (
                       id TEXT PRIMARY KEY, peer TEXT NOT NULL, author TEXT NOT NULL, report TEXT)""")
@@ -68,6 +95,9 @@ def status(root, identifier, actor, *, as_device=False):
             return unavailable
         row = db.execute("SELECT author, report FROM report_requests WHERE id=?", (identifier,)).fetchone()
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        diagnostic = None
+        if row and row[1] and "report_recipe_signals" in tables and _can_view(root, actor, as_device, row[0]):
+            diagnostic = db.execute("SELECT signal FROM report_recipe_signals WHERE id=?", (identifier,)).fetchone()
         local = None
         if {"sent_authors", "mail_route_claims"} <= tables:
             local = db.execute("SELECT a.author, c.carrier, c.receipt FROM sent_authors a "
@@ -89,6 +119,8 @@ def status(root, identifier, actor, *, as_device=False):
     if row[1] is not None:
         report = json.loads(row[1])
         result.update(status="report_received", report=report, inbox_status=report["inbox_status"], model_status="unverified")
+        if diagnostic:
+            result["recipe_signal"] = json.loads(diagnostic[0])
         if report["placement"] in {"current_turn", "next_turn", "original_session"}:
             result["session_accepted"] = True
         elif (route.get("transport") == "github" and report["inbox_status"] == "received"
@@ -140,7 +172,13 @@ def record_report(root, envelope):
         if (recipient is not None or author is not None) and not messages.matches_participant(
                 recipient, author, root=root, exact=True):
             return False
-        db.execute("UPDATE report_requests SET report=? WHERE id=? AND report IS NULL", (_json(report), identifier))
+        fresh = db.execute("UPDATE report_requests SET report=? WHERE id=? AND report IS NULL",
+                           (_json(report), identifier)).rowcount
+        if fresh and session_relay.report_can_diagnose(report["session_status"], report["placement"]):
+            diagnostic = session_relay.report_signal(envelope.get("subject"))
+            if diagnostic:
+                db.execute("CREATE TABLE IF NOT EXISTS report_recipe_signals (id TEXT PRIMARY KEY, signal TEXT NOT NULL)")
+                db.execute("INSERT INTO report_recipe_signals VALUES (?, ?)", (identifier, _json(diagnostic)))
     return True
 
 

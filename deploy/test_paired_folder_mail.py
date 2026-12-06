@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -268,6 +269,8 @@ class MailTest(unittest.TestCase):
     def isolated_install(self):
         root = self.base / "real-cli"
         root.mkdir()
+        if os.name == "nt":
+            self.addCleanup(self.remove_fixture_wake_task, root)
         repo = Path(__file__).resolve().parents[1]
         (root / "launch.py").write_text(
             "import os,runpy,sys\nfrom pathlib import Path\n"
@@ -280,6 +283,27 @@ class MailTest(unittest.TestCase):
         state, share = self.base / "isolated-state", self.base / "isolated-share"
         mail.init(state, share, root, "room", "localbox", "fixture", "peer-s")
         return root, state, share
+
+    def remove_fixture_wake_task(self, root):
+        from src.runtime import jobs, wake_worker
+
+        self.assertEqual(root.resolve(), (self.base / "real-cli").resolve())
+        task = jobs._ps_literal(wake_worker._task_name(root))
+        args = jobs._ps_literal(subprocess.list2cmdline(wake_worker._task_arguments(root)))
+        exe = jobs._ps_literal(Path(sys.executable).with_name("pythonw.exe"))
+        # A failed assertion can leave the synthetic receiver asleep. Retire only this fixture's
+        # registration, before TemporaryDirectory removes its files, and verify deletion.
+        jobs._scheduler(
+            f"$name={task}; $argsExpected={args}; $exeExpected={exe}; "
+            "$service=New-Object -ComObject Schedule.Service; $service.Connect(); $folder=$service.GetFolder('\\'); "
+            "function FindTask { try { $folder.GetTask($name) } catch { "
+            "if ($_.Exception.HResult -ne -2147024894) { throw } } }; "
+            "$t=FindTask; if ($null -eq $t) { return }; $actions=$t.Definition.Actions; "
+            "if ($actions.Count -ne 1 -or $actions.Item(1).Arguments -cne $argsExpected -or "
+            "$actions.Item(1).Path -ine $exeExpected) { throw 'Synthetic task identity mismatch' }; "
+            "if ($t.State -in 2,4) { $t.Stop(0) }; $folder.DeleteTask($name,0); "
+            "if ($null -ne (FindTask)) { throw 'Synthetic task still registered' }"
+        )
 
     def test_real_control_slot_upgrade_and_daily_status_without_a_new_binding(self):
         from src.runtime import messages

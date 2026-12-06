@@ -2,6 +2,19 @@
 
 [简体中文](CHANGELOG.md) · **English**
 
+## Windows Pair 1.1.4 · 2026-12-06
+
+Learned preferences have age and count limits per client and configuration scope. Inspect them with `xdev recipe list --client CLIENT`. First-letter guidance now covers missing sender identity and return addresses together. Delivery checks continue to use the original letter ID. [Receiver checks and policies](CLIENTS.en.md#when-a-receiver-changes)
+
+For Claude, `ai --check`, return-address checks and wake recovery respect the requested delivery mode, receiver registration and any locally retired recipe. AI clients can inspect local recipe history with the `recipe-list` and `recipe-scopes` actions of `xdev_msg`.
+
+- Antigravity accepts notices with both a subject and a communication intent. One sidecar can receive for multiple selected projects or individual chats, using a stable launcher in the installation directory.
+- The Windows CLI can reply from a UTF-8 file, preserving blank lines and original line endings.
+- Replies follow the original return address. `--queue` applies to the letter being sent, and `--return-queue` allows replies back to the sender to queue. Newly created queue-only return addresses record that mode. If an older queue-only address omits the mode, the replier is prompted to choose delayed delivery for that reply.
+- Claude return addresses now distinguish a missing registration from an unverified route. A missing receiver-side profile, multiple candidates, or a registration of unverified compatibility yields `bidirectional_ready: null`. Delivery and wake retries on the receiving process resolve the configuration root in the same order. Claude and DSH provide stable diagnostic codes for probe failures.
+- After mailbox delivery, `msg status` reports the arrival time, native delivery outcome, retry state and latest check separately. A retry scheduled at send time is dated. The sender can inspect a same-device retry and reports the observations available for a remote one. Reads and linked replies retain separate evidence.
+- Rechecking a group send updates each copy by its original letter ID. A recipient's current busy, maintenance or quota declaration can explain a delay. Cross-device checks account for clock differences, and group summaries omit the recipient's free-text note.
+
 ## Windows Pair 1.1.2 · 2026-12-04
 
 Supported recipients can wake the original chat in the background after a definite missed handoff. Sends, replies and group copies report what reached its destination and what can happen next. [Release notes](RELEASE-NOTES.en.md)

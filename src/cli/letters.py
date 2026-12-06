@@ -28,12 +28,16 @@ def _source(root, identifier, actor):
     return source
 
 
+def read_body_file(path, *, newline=None):
+    with path.open(encoding="utf-8-sig", newline=newline) as stream:
+        return stream.read(65537)
+
+
 def _body(args, forward):
     if args.stdin:
         body = sys.stdin.read(65537)
     elif args.text_file:
-        with args.text_file.open(encoding="utf-8-sig") as stream:
-            body = stream.read(65537)
+        body = read_body_file(args.text_file)
     else:
         body = args.text
     if body is None and forward:
@@ -122,7 +126,7 @@ def _batch_preflight(observation):
     declaration = observation.get("declaration")
     if isinstance(declaration, dict):
         # The author needs the scheduling constraint. Do not put a peer's free-text reason in the batch journal.
-        result["declaration"] = {key: declaration[key] for key in ("state", "source", "observed_at", "expires_at", "expired")
+        result["declaration"] = {key: declaration[key] for key in ("state", "source", "observed_at", "expires_at", "expires_at_local_bound", "expired")
                                  if key in declaration}
     return result
 
@@ -191,23 +195,47 @@ def deliver(root, args):
             args.id = stable_id("broadcast", author_key, sorted(targets), args.text, args.subject)
         if args.intent is not None:
             args.id = stable_id("intent", args.id, args.intent)
-    group = source.get("group") if choice == "all" else None
-    if len(targets) > 1 and group is None:
-        from src.cli.main import _return_endpoint
-        routes = [{**t, **({"delivery": "queue"} if args.queue else {})} for t in targets.values()]
-        callback = _return_endpoint(root, args, origin, actor)
-        if callback and callback.get("client") and address_key(callback, root=root) == author_key:
-            routes.append(callback)
-        group = normalize_group({"id": stable_id("group", author_key, args.id),
-                                 "members": [actor, *[messages.normalize_participant(t) for t in targets.values()]],
-                                 "routes": routes})
     link = args.reply_to if redirect else None
+
+    def fingerprint_for(group):
+        value = stable_id("plan", plan_group(group, root), args.text, args.subject, args.kind, link, (attachment or {}).get("sha256"),
+                          device_key(args.return_host, root), args.return_client, args.return_session, args.return_codex_home,
+                          args.return_claude_home, args.return_queue, args.one_way, args.steer, args.queue, args.idle_only)
+        if args.delivery_report:
+            value = stable_id("delivery-report", value)
+        return stable_id("intent", value, args.intent) if args.intent is not None else value
+
+    group = source.get("group") if choice == "all" else None
+    legacy_group = False
+    if len(targets) > 1 and group is None:
+        from src.cli.main import _return_endpoint, _queue_only, _legacy_callback
+        from src.runtime.correspondence import matches_existing_plan
+
+        own_callback = _return_endpoint(root, args, origin, actor)
+
+        def new_group(legacy=False):
+            routes = []
+            for endpoint in targets.values():
+                queue = args.queue if legacy else _queue_only(endpoint["client"])
+                routes.append({**endpoint, "delivery": "queue"} if queue else endpoint)
+            callback = _legacy_callback(args, own_callback) if legacy else own_callback
+            if callback and callback.get("client") and address_key(callback, root=root) == author_key:
+                routes.append(callback)
+            return normalize_group({"id": stable_id("group", author_key, args.id),
+                                    "members": [actor, *[messages.normalize_participant(t) for t in targets.values()]],
+                                    "routes": routes})
+
+        group = new_group()
+        previous_group = new_group(legacy=True)
+        if group != previous_group and matches_existing_plan(root, actor, args.id, fingerprint_for(previous_group)):
+            group, legacy_group = previous_group, True
     if not targets:
         return _send(root, args, attachment=attachment)
     deliveries = []
     blocked = []
     for key, endpoint in targets.items():
         single = copy(args)
+        single.legacy_group_callback = legacy_group
         single.to, single.client, single.session = endpoint["device"], endpoint["client"], endpoint["session"]
         single.codex_home, single.claude_home = endpoint.get("codex_home"), endpoint.get("claude_home")
         single.queue = args.queue or endpoint.get("delivery") == "queue"
@@ -272,16 +300,10 @@ def deliver(root, args):
         return send_one(deliveries[0])
     fields = ("id", "host", "client", "session", "ok", "status", "transport", "route_attempts", "inbox_status", "session_status",
               "current_turn_accepted", "return_session_status", "return_address_known", "bidirectional_ready",
-              "return_error_code", "return_next_action", "error_code", "error_message", "session_accepted",
+              "return_error_code", "return_next_action", "return_diagnostic", "error_code", "error_message", "session_accepted",
               "communication_intent", "intent_delivery", "delivery", "submission_status", "recipient_identity",
-              "requested_delivery_mode", "scope")
-    fingerprint = stable_id("plan", plan_group(group, root), args.text, args.subject, args.kind, link, (attachment or {}).get("sha256"),
-                            device_key(args.return_host, root), args.return_client, args.return_session, args.return_codex_home,
-                            args.return_claude_home, args.return_queue, args.one_way, args.steer, args.queue, args.idle_only)
-    if args.delivery_report:
-        fingerprint = stable_id("delivery-report", fingerprint)
-    if args.intent is not None:
-        fingerprint = stable_id("intent", fingerprint, args.intent)
+              "requested_delivery_mode", "return_delivery_mode", "scope")
+    fingerprint = fingerprint_for(group)
     done = batch_state(root, actor, args.id, fingerprint)
 
     def submit(single):
@@ -301,11 +323,23 @@ def deliver(root, args):
                     saved = {**saved, "submission_status": saved.get("submission_status", saved.get("status")),
                              "status": latest["state"]}
                 saved = {**saved, "delivery": latest}
+                if latest["state"] == "pending_wake":
+                    if saved.get("transport") == "local":
+                        from src.runtime import wake_recovery
+                        saved["recipient_wake"] = wake_recovery.schedule(root, saved["id"], route="local") or {"state": "not_found"}
+                    # As msg status does: the journal's preflight declaration is a send-time snapshot,
+                    # so a pending copy is explained only by the declaration known now.
+                    declared = mail_contact.declaration(root, actor, target) if actor else None
+                    if declared:
+                        saved[contact.REPLAY_DECLARATION] = _batch_preflight({"declaration": declared})["declaration"]
             return {"preflight": {"status": "not_recorded"}, "communication_intent": args.intent,
                     "intent_delivery": "unspecified" if args.intent is None else "unverified",
                     **saved, "previously_accepted": True}
         raw = send_one(single)
         result = {k: raw[k] for k in fields if k in raw}
+        for name in ("native_attempt", "wake_recovery"):  # body-free; each copy's follow_up reads them
+            if name in raw:
+                result[name] = raw[name]
         if "delivery_receipt" in raw:
             result["delivery_receipt"] = {"scope": raw["delivery_receipt"]["scope"]}
         result["preflight"] = _batch_preflight(raw.get("preflight"))
@@ -315,6 +349,11 @@ def deliver(root, args):
             directory = transport.directory(root)
             receipt = {**result, "host": directory.mail_device(result["host"])} if directory.legacy_clients else result
             batch_state(root, actor, args.id, fingerprint, receipt=receipt)
+        if raw.get("receiver_check"):
+            # A check describes the current sender; never replay it from the durable batch receipt.
+            result["receiver_check"] = raw["receiver_check"]
+        if raw.get("recipient_wake"):
+            result["recipient_wake"] = raw["recipient_wake"]
         return result
 
     with ThreadPoolExecutor(max_workers=min(4, len(deliveries))) as pool:

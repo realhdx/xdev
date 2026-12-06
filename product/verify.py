@@ -124,6 +124,12 @@ def runtime_filenames(version="1.0.0"):
         files.add("src/runtime/delivery_status.py")
     if version_components(version) >= (1, 1, 2):
         files.update({"src/runtime/wake_recovery.py", "src/runtime/wake_worker.py"})
+    if version_components(version) >= (1, 1, 4):
+        files.update({"src/adapters/recipes.py", "src/adapters/recipe_guidance.py"})
+        # These three frozen review archives predate retention and must still verify.
+        early_reviews = {"1.1.4-review.1", "1.1.4-review.2", "1.1.4-review.3"}
+        if version.split("+", 1)[0] not in early_reviews:
+            files.add("src/adapters/recipe_history.py")
     return files
 
 

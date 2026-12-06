@@ -18,8 +18,18 @@ ADAPTERS = {
                  "delivery_options": ["steer", "queue", "idle_only"], "default_delivery": "steer",
                  "model_processing": "unverified"},
     "claude": {"backend": "native_named_pipe_candidate", "existing_session": True,
+               "recipe_policies": True, "recipe_scope": "local-default", "recipe_baseline": "legacy-trace-v1",
+               "acceptance_rules": [
+                   {"scope": "original_session", "all": {"ok": True, "status": ["admitted", "already_admitted"],
+                         "client": "claude", "evidence": "original_trace_user_marker"}},
+                   {"scope": "original_session", "all": {"ok": True, "status": "already_admitted",
+                         "client": "claude", "admission_evidence": "official_channel_receipt_tool",
+                         "read_status": "explicit_native_tool_receipt"}}],
                "native_version": "2.1.325", "peer_protocol": 1, "platform": "native_windows",
                "supported_image": "Desktop claude-code/2.1.325/<12-hex-cache>/claude.exe only",
+               "registered_channel": {"delivery": "explicit_queue", "profile": "default",
+                   "requires": "exact live SessionStart binding and connected official channel",
+                   "admission_evidence": "explicit receipt in the original chat"},
                "requires_live_registration": True, "offline": "requires_activation",
                "write_without_ack": "unknown", "admission_evidence": "original_trace_user_marker",
                "gui_fallback": "explicit_existing_chat_workflow_required_not_automated",
@@ -38,6 +48,7 @@ ADAPTERS = {
                   "admission_evidence": "native_input_surface_ack_only",
                   "engine_queue_admission": "unverified", "model_processing": "unverified"},
     "antigravity": {"backend": "official_agentapi_sidecar", "existing_session": True,
+                    "recipe_policies": True, "recipe_scope": "official-sidecar", "recipe_baseline": "trace-immediate-v1",
                     "default_delivery": "unsupported_requires_binding", "delivery_options": ["queue"],
                     "requires_loaded_sidecar": True, "exact_target_verification": True,
                     "binding_modes": ["explicit_sessions", "verified_project_roots"],
@@ -137,6 +148,55 @@ def receiver_bound(root, client, session):
     return host_catalog.discover(root, client, session)[1] is not None
 
 
+READINESS_STATES = frozenset({"ready", "not_ready", "ambiguous", "incomplete", "unknown"})
+# A not_ready answer names one of these existing return_session_status words.
+READINESS_NOT_READY_STATUSES = frozenset({"requires_activation", "requires_receiver_binding", "binding_unverified"})
+
+
+def _readiness_answer(found, public_details):
+    """Every optional detail must be one of the adapter's published constants."""
+    if not isinstance(found, dict) or not isinstance(found.get("state"), str) or found["state"] not in READINESS_STATES:
+        return False
+    if found.keys() - {"state", "status", "reason", "resolution", "error_code", "next_action", "excluded_route",
+                       "queue_registration"}:
+        return False
+    status = found.get("status")
+    if found["state"] == "not_ready":
+        if not isinstance(status, str) or status not in READINESS_NOT_READY_STATUSES:
+            return False
+    elif "status" in found:
+        return False
+    return all(isinstance(value, str) and value in public_details.get(key, ())
+               for key, value in found.items() if key not in ("state", "status"))
+
+
+def readiness(root, client, session, profile=None, *, refresh=False, allow_queue=False):
+    """Ask a built-in adapter whether it could attempt a wake at this exact address now.
+
+    A provider may define readiness(root, session[, profile]); the profile is passed only when the
+    descriptor has a profile_field. The hook sends nothing and writes no state. It resolves the
+    address the way the provider's delivery does; where that depends on the delivering process's
+    environment, the hook reports incomplete rather than using the caller's. It returns no secret
+    and no exception text, although a provider may parse a file holding one in memory. "ready"
+    only means an attempt is possible: admission is still proved by the native result.
+    """
+    spec = ADAPTERS.get(client_name(client))
+    adapter = importlib.import_module(spec["module"]) if spec else None
+    hook = getattr(adapter, "readiness", None)
+    if hook is None:
+        return {"state": "unknown", "reason": "no_read_only_probe"}
+    args = (root, session, profile) if spec.get("profile_field") else (root, session)
+    options = {}
+    if refresh and getattr(adapter, "READINESS_REFRESH", False):
+        options["refresh"] = True
+    if client == "claude" and allow_queue:
+        options["allow_queue"] = True
+    found = hook(*args, **options)
+    if not _readiness_answer(found, getattr(adapter, "READINESS_DETAILS", {})):
+        raise ValueError("A client adapter returned an invalid readiness answer")
+    return found
+
+
 def discover(root, client=None, session=None):
     from src.adapters import host_catalog, portable
     if client is not None:
@@ -194,7 +254,8 @@ def validate(client, session, steer=False, idle_only=False, codex_home=None, cla
         raise ValueError(client + " does not support steer or idle-only")
 
 
-def submit(root, identifier, session, client="opencode", steer=False, idle_only=False, codex_home=None, claude_home=None, *, force_queue=False):
+def submit(root, identifier, session, client="opencode", steer=False, idle_only=False, codex_home=None, claude_home=None, *,
+           force_queue=False, selected_mode=None):
     """Use the client's own durable admission ledger; never infer model processing."""
     validate(client, session, steer, idle_only, codex_home, claude_home)
     session = canonical_session(client, session)
@@ -227,6 +288,8 @@ def submit(root, identifier, session, client="opencode", steer=False, idle_only=
     if profile:
         extra.append({"codex_home": codex_home, "claude_home": claude_home}[profile])
     options = {}
+    if client == "claude" and selected_mode in (None, "queue") and module.channel_eligible(item, session, claude_home):
+        options["allow_registered_channel"] = True
     if force_queue:
         if not spec.get("force_queue_option"):
             raise ValueError("This provider has no separate native queue option")
@@ -234,13 +297,15 @@ def submit(root, identifier, session, client="opencode", steer=False, idle_only=
     return module.submit(root, identifier, session, steer, idle_only, *extra, **options)
 
 
-def notify(root, payload):
+def notify(root, payload, *, selected_mode=None):
     allowed = {"id", "session", "client", "steer", "idle_only", "codex_home", "claude_home", "force_queue"}
     if payload.keys() - allowed:
         raise ValueError("Unknown AI notification arguments")
     if not isinstance(payload.get("id"), str) or not payload["id"].strip():
         raise ValueError("Supply the stored mailbox message ID")
     options = {}
+    if selected_mode is not None:
+        options["selected_mode"] = selected_mode
     if "force_queue" in payload:
         if not descriptor(payload.get("client")).get("force_queue_option") or type(payload["force_queue"]) is not bool:
             raise ValueError("force_queue must be a boolean for a provider supporting it")

@@ -91,9 +91,24 @@ def batch_state(root, author, operation, fingerprint, *, receipt=None):
         db.execute("INSERT OR IGNORE INTO plans VALUES (?,?,?)", (author_id, operation, fingerprint))
         saved, = db.execute("SELECT fingerprint FROM plans WHERE author=? AND operation=?", (author_id, operation)).fetchone()
         if saved != fingerprint:
-            raise ValueError("This batch ID already belongs to a different message or list of recipients")
+            raise ValueError("This batch ID already belongs to a different message or list of recipients. "
+                             "Check the original per-recipient copy IDs with msg status before resending. "
+                             "Use an explicit new --id only for an intentionally separate batch.")
         if receipt is not None:
             db.execute("INSERT OR IGNORE INTO accepted VALUES (?,?,?,?)",
                        (author_id, operation, receipt["id"], json.dumps(receipt, ensure_ascii=False)))
         rows = db.execute("SELECT letter,receipt FROM accepted WHERE author=? AND operation=?", (author_id, operation))
         return {key: json.loads(value) for key, value in rows}
+
+
+def matches_existing_plan(root, author, operation, fingerprint):
+    """Recognize a legacy group plan before resuming any missing copies."""
+    path = root / "state" / "discussion-sends.sqlite3"
+    if not path.is_file():
+        return False
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='plans'").fetchone():
+            return False
+        row = db.execute("SELECT fingerprint FROM plans WHERE author=? AND operation=?",
+                         (stable_id("author", address_key(author, root=root)), operation)).fetchone()
+    return row == (fingerprint,)

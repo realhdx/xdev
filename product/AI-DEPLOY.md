@@ -2,12 +2,16 @@
 
 [English](AI-DEPLOY.en.md) | **简体中文**
 
-适用于 xdev Windows Pair 1.1.2。所选助手需要能在各目标 Windows 设备的指定用户账户中运行 PowerShell。[手动安装与日常使用](README.md)
+适用于 xdev Windows Pair 1.1.4。所选助手需要能在各目标 Windows 设备的指定用户账户中运行 PowerShell。[手动安装与日常使用](README.md)
+
+请从 [Windows Pair 1.1.4 发行页](https://github.com/realhdx/xdev/releases/tag/v1.1.4) 下载 Windows 安装包和同名校验文件。
+
+新客户端接入后，运行 `xdev help onboard zh` 或调用 `xdev_help(group="onboard", operation="zh")` 检查设备、工具加载与回信地址。
 
 ## 可直接交给助手的任务
 
 ```text
-请从 https://github.com/realhdx/xdev/releases/tag/v1.1.2 下载 xdev 安装包和校验文件，按包内 AI 部署指南在我指定的 Windows 设备上安装并验证。
+请从 https://github.com/realhdx/xdev/releases/tag/v1.1.4 下载 Windows Pair 安装包和校验文件，按包内 AI 部署指南在我指定的 Windows 设备上安装或升级 xdev，并验证结果。
 ```
 
 ## 安装或升级
@@ -48,7 +52,9 @@ py -3.14 -B deploy/clients.py restore --receipt '<receipt_path>'
 
 既有 DSH 配置如需保留一份明确限定的名单，可用 `py -3.14 -B deploy/dsh_roots.py --session <ID> --apply`，多选时重复 `--session`。`--all-existing --apply` 会列入该配置已有的所有根聊天。需要单独刷新 MCP 时用 `--refresh-mcp`。
 
-**Antigravity 原聊天。** 若用户选择这个入口，在该配置的 `~/.gemini/config/sidecars/xdev-receiver/sidecar.json` 中，以 Python 作为 `command`，`args` 依次填入 `-I`、`-B`、当前 xdev 运行时内 `src/adapters/antigravity.py` 的绝对路径、`--bridge`、安装根下 `state/antigravity-native` 的绝对路径、`--agentapi`、Antigravity 自带的 `language_server.exe` 绝对路径，再加 `--project-of` 和该项目的一个已有根聊天 ID。需要限定到个别聊天时改用可重复的 `--session`。在宿主的 `config.json` 中启用 `sidecars.xdev-receiver.enabled`，保留同文件中的其他设置。项目模式会逐次核对目标聊天与项目。用 `--queue` 发送一封测试信，按原 ID 核对已读与回信。[Antigravity 官方侧车配置](https://antigravity.google/docs/sidecars)
+**Antigravity 原聊天。** 在宿主配置的 `~/.gemini/config/sidecars/xdev-receiver/sidecar.json` 中，以 Python 作为 `command`。使用 Windows Pair 1.1.4 安装器后，将 `args` 依次设为 `-I`、`-B`、安装根下 `launch.py` 的绝对路径、`antigravity-sidecar`、`--bridge`、安装根下 `state/antigravity-native` 的绝对路径、`--agentapi`、宿主的 `language_server.exe` 绝对路径，最后加上接收范围。将各参数分开填写。在宿主的 `config.json` 中启用 `sidecars.xdev-receiver.enabled`。[Antigravity 官方侧车配置](https://antigravity.google/docs/sidecars)
+
+每项 `--session <聊天ID>` 只接收这个聊天。每项 `--project-of <已有根聊天ID>` 接收该项目经宿主核实的根聊天。两种参数都可重复和组合。从固定版本路径迁移时，换成新入口并保留原接收范围，重启侧车。回退到 1.1.2 时须恢复该版支持的范围写法（一个项目，或逐一列出聊天）。用 `--queue` 向选定原聊天寄带主题和回复意图的测试信，按原信编号核对已读与关联回信。
 
 ## 验收并交付
 
@@ -82,7 +88,7 @@ xdev 维护设备配对、文件与任务操作、会话寻址、投递和回执
 
 ### 离线依赖
 
-xdev 自有源码采用 MPL-2.0，许可全文和推荐引用信息分别位于安装包根目录的 `LICENSE` 和 `CITATION.cff`。Windows Pair 1.1.2 随附的 31 个上游 Python wheel 采用各自的许可。解开 `assets/optional-deps.zip` 可查看 `wheelhouse/`、逐文件 SHA-256 清单和 `requirements.lock.txt`。wheel 本身也是 ZIP，其中的 `*.dist-info/METADATA` 记录版本与发布信息，`*.dist-info/licenses/` 和个别源码目录保存上游许可及声明。
+xdev 自有源码采用 MPL-2.0，许可全文和推荐引用信息分别位于安装包根目录的 `LICENSE` 和 `CITATION.cff`。Windows Pair 1.1.4 随附的 31 个上游 Python wheel 采用各自的许可。解开 `assets/optional-deps.zip` 可查看 `wheelhouse/`、逐文件 SHA-256 清单和 `requirements.lock.txt`。wheel 本身也是 ZIP，其中的 `*.dist-info/METADATA` 记录版本与发布信息，`*.dist-info/licenses/` 和个别源码目录保存上游许可及声明。
 
 | 上游包声明的许可 | 包名和版本 |
 | --- | --- |

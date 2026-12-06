@@ -1,11 +1,11 @@
-"""Pinned native Claude inbox candidate; no CLI resume or permission changes.
+"""Original Claude chats with a pinned legacy receiver and an opt-in official channel.
 
 Only a matching live 2.1.325 peerProtocol=1 registration can be written.
 Published peerToken is read inside a bounded local helper, never returned.
 A pipe write has no admission ACK: only the original user trace can confirm it.
 """
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import hashlib
 import json
 import os
@@ -22,6 +22,10 @@ from uuid import UUID
 VERSION = "2.1.325"
 WRITE_TIMEOUT = 8
 TRACE_BYTES = 64 * 1024 * 1024
+RECIPE_SCOPE = "local-default"
+BASELINE_RECIPE = "legacy-trace-v1"
+CHANNEL_RECIPE = "official-channel-v1"
+AMBIGUOUS_ROOT = {"ambiguous_live_registration", "ambiguous_original_trace", "discovery_incomplete"}
 
 
 def _canonical_session(value):
@@ -43,8 +47,8 @@ def _regular(path, maximum):
 
 
 def _home(override):
-    raw = override or os.environ.get("XDEV_CLAUDE_HOME") or os.environ.get("CLAUDE_CONFIG_DIR")
-    home = Path(raw).expanduser() if raw else Path.home() / ".claude"
+    # Callers pass a resolved override; effective_root alone reads the root variables.
+    home = Path(override).expanduser()
     if not home.is_absolute():
         raise ValueError("Claude home must be an absolute path on the recipient device")
     return home
@@ -127,11 +131,17 @@ def _pipe_name(value):
     return value.lower()
 
 
-def _registrations(home, session):
+def _scan(home, session):
+    """Bounded scan of one home: (pinned registrations, count of other live ones).
+
+    The count covers a registration of this session whose process passes the same liveness
+    checks but whose version, peer protocol or image is not the pinned one. It is only reported;
+    nothing is ever written to it.
+    """
     directory = home / "sessions"
     if not directory.is_dir() or directory.is_symlink():
-        return []
-    found = []
+        return [], 0
+    found, unverified = [], 0
     for index, metadata in enumerate(directory.glob("*.json")):
         if index >= 1024:
             raise ValueError("Claude registration discovery limit reached")
@@ -143,9 +153,10 @@ def _registrations(home, session):
             if not isinstance(row, dict) or row.get("sessionId") != session:
                 continue
             pid = int(metadata.stem)
-            if (pid <= 0 or metadata.stem != str(pid) or row.get("pid") != pid or row.get("version") != VERSION
-                    or type(row.get("peerProtocol")) is not int or row["peerProtocol"] != 1):
+            if pid <= 0 or metadata.stem != str(pid) or row.get("pid") != pid:
                 continue
+            pinned = (row.get("version") == VERSION and type(row.get("peerProtocol")) is int
+                      and row["peerProtocol"] == 1)
             process = _process(pid)
             if not process or not process["same_user"]:
                 continue
@@ -155,7 +166,8 @@ def _registrations(home, session):
             if row.get("pidDomain") != process["pid_domain"]:
                 continue
             image = process["image"].replace("\\", "/")
-            if not re.search(r"/claude-code/2\.1\.325/[0-9a-f]{12}/claude\.exe$", image, re.I):
+            if not pinned or not re.search(r"/claude-code/2\.1\.325/[0-9a-f]{12}/claude\.exe$", image, re.I):
+                unverified += 1
                 continue
             pipe = row.get("messagingSocketPath")
             canonical = _pipe_name(pipe)
@@ -166,7 +178,11 @@ def _registrations(home, session):
                           "session": session, "home": str(home), "version": VERSION, "peer_protocol": 1})
         except (OSError, ValueError, TypeError):
             continue
-    return found
+    return found, unverified
+
+
+def _registrations(home, session):
+    return _scan(home, session)[0]
 
 
 def _discover(home, session):
@@ -205,28 +221,158 @@ def _candidate_homes():
 
 
 def _select_home(override, session):
+    """(home, registration, reason, unverified live count) under one override or the default homes."""
     if override:
         candidates, incomplete = [_home(override)], False
     else:
         candidates, incomplete = _candidate_homes()
-    active = []
+    active, unverified = [], 0
     for home in candidates:
         try:
-            active.extend((home, item) for item in _registrations(home, session))
+            pinned, others = _scan(home, session)
         except (OSError, ValueError):
             incomplete = True
+            continue
+        active.extend((home, item) for item in pinned)
+        unverified += others
     if incomplete:
-        return None, None, "discovery_incomplete"
+        return None, None, "discovery_incomplete", unverified
     if len(active) > 1:
-        return None, None, "ambiguous_live_registration"
+        return None, None, "ambiguous_live_registration", unverified
     if active:
-        return *active[0], None
+        return *active[0], None, unverified
     offline = [home for home in candidates if (home / "projects/session" / (session + ".jsonl")).is_file()]
     if len(offline) > 1:
-        return None, None, "ambiguous_original_trace"
+        return None, None, "ambiguous_original_trace", unverified
     if offline:
-        return offline[0], None, "session_offline"
-    return (candidates[0] if override else None), None, "no_live_registration"
+        return offline[0], None, "session_offline", unverified
+    return (candidates[0] if override else None), None, "no_live_registration", unverified
+
+
+ROOT_VARIABLES = ("XDEV_CLAUDE_HOME", "CLAUDE_CONFIG_DIR")
+READINESS_DETAILS = {
+    "reason": ("session_offline", "no_live_registration", "live_registration_unverified_version",
+               "ambiguous_live_registration", "ambiguous_original_trace", "discovery_incomplete",
+               "receiver_root_unverified", "legacy_recipe_retired", "channel_binding_unverified", "no_host_receiver",
+               "recipe_policy_unverified"),
+    "resolution": ("registered_official_queue",),
+    "excluded_route": ("legacy", "official_channel", "both"),
+    "queue_registration": ("registered", "missing", "unverified"),
+}
+
+
+def effective_root(session, claude_home=None, *, in_delivery_process, pinned_home=None):
+    """Resolve the Claude root that delivery to this exact address uses. Read-only.
+
+    Delivery, wake retries and the readiness hook all call this, so they cannot disagree about
+    the root. Precedence: the address's claude_home; then the delivering process's
+    XDEV_CLAUDE_HOME, then CLAUDE_CONFIG_DIR; then pinned_home, the home a delivery ledger row
+    reserved for this letter; then the bounded default homes under the delivering process's
+    USERPROFILE and LOCALAPPDATA.
+
+    in_delivery_process=False is for a process that only describes the address, such as a sender
+    checking its own return address. The variables and default homes then belong to another
+    process: without an address claude_home the root cannot be rebuilt here, the reason is
+    receiver_root_unverified, and nothing is scanned. This process's own environment never
+    stands in for the receiver's.
+    """
+    unresolved = {"home": None, "registration": None, "unverified_live": 0}
+    if claude_home:
+        override, source = claude_home, "address"
+    elif not in_delivery_process:
+        return {**unresolved, "source": "receiver_environment", "reason": "receiver_root_unverified"}
+    else:
+        override = next((os.environ[name] for name in ROOT_VARIABLES if os.environ.get(name)), None)
+        source = "receiver_environment" if override else "default_discovery"
+    if override is None and pinned_home:
+        return {**unresolved, "source": "ledger", "home": Path(pinned_home), "reason": None}
+    home, registration, reason, unverified = _select_home(override, session)
+    return {"source": source, "home": home, "registration": registration, "reason": reason,
+            "unverified_live": unverified}
+
+
+def observed_legacy_readiness(found):
+    """Describe a completed read-only root check using public reason codes."""
+    reason = found.get("reason")
+    if found["registration"] is not None:
+        return {"state": "ready"}
+    if reason in ("discovery_incomplete", "receiver_root_unverified"):
+        return {"state": "incomplete", "reason": reason}
+    if reason in ("ambiguous_live_registration", "ambiguous_original_trace"):
+        return {"state": "ambiguous", "reason": reason}
+    if found.get("unverified_live"):
+        # Live, but not a version this adapter writes to: not offline, and activation would not help.
+        return {"state": "not_ready", "status": "binding_unverified", "reason": "live_registration_unverified_version"}
+    return {"state": "not_ready", "status": "requires_activation", "reason": reason or "no_live_registration"}
+
+
+def recipe_route_states(root, session):
+    """Inspect preferences for the two default-profile routes without registering a receiver."""
+    from src.adapters import recipes
+    states = {}
+    unavailable = {"legacy": "unverified", "channel": "unverified", "recipe_state": "history_unavailable"}
+    for key, label in (("legacy", BASELINE_RECIPE), ("channel", CHANNEL_RECIPE)):
+        try:
+            decision = recipes.decide(root, "claude", session, scope=RECIPE_SCOPE,
+                                      baseline=BASELINE_RECIPE, observed=label)
+            if decision.get("recipe_state") == "history_unavailable":
+                return unavailable
+            states[key] = decision["state"]
+            if decision.get("recipe_state"):
+                states["recipe_state"] = decision["recipe_state"]
+        except (OSError, ValueError, sqlite3.Error):
+            return unavailable
+    return states
+
+
+def route_readiness(root, session, claude_home=None, *, allow_queue=False, in_delivery_process=False):
+    """Check only the routes this exact address and requested placement can use."""
+    session = _canonical_session(session)
+    if claude_home or any(os.environ.get(key) for key in ROOT_VARIABLES):
+        found = effective_root(session, claude_home, in_delivery_process=in_delivery_process)
+        return observed_legacy_readiness(found)
+    policies = recipe_route_states(root, session)
+    if policies.get("recipe_state") == "history_unavailable":
+        return {"state": "incomplete", "reason": "recipe_policy_unverified"}
+    legacy_retired = policies["legacy"] == "retired"
+    channel_retired = allow_queue and policies["channel"] == "retired"
+    extras = {}
+    if legacy_retired or channel_retired:
+        extras["excluded_route"] = ("both" if legacy_retired and channel_retired else
+                                    "legacy" if legacy_retired else "official_channel")
+    if legacy_retired and (not allow_queue or channel_retired):
+        return {"state": "not_ready", "status": "binding_unverified", "reason": "legacy_recipe_retired", **extras}
+    queue_registration = None
+    if allow_queue and not channel_retired:
+        try:
+            queue_registration = "registered" if registered_channel(root, session) else "missing"
+        except (OSError, ValueError):
+            queue_registration = "unverified"
+        if queue_registration == "registered" and (legacy_retired or policies["channel"] in ("canonical", "temporary")):
+            return {"state": "ready", "resolution": "registered_official_queue", **extras}
+    found = effective_root(session, claude_home, in_delivery_process=in_delivery_process)
+    legacy = observed_legacy_readiness(found)
+    if legacy["state"] == "ready" and not legacy_retired:
+        return {**legacy, **extras}
+    if queue_registration:
+        extras["queue_registration"] = queue_registration
+    if queue_registration == "registered":
+        # A fallback queue needs a definite miss on the original route. The sender
+        # cannot reconstruct the receiver's environment or decide that gate from registration.
+        if legacy["state"] == "not_ready":
+            return {"state": "ready", "resolution": "registered_official_queue"}
+        return {**legacy, **extras}
+    if queue_registration == "unverified":
+        return {"state": "incomplete", "reason": "channel_binding_unverified", **extras}
+    if legacy["state"] == "ready":
+        # The legacy receiver was found but policy excludes it. The authorized
+        # queue could carry the letter once its exact official receiver registers.
+        return {"state": "not_ready", "status": "requires_activation", "reason": "no_host_receiver", **extras}
+    return {**legacy, **extras}
+
+
+def readiness(root, session, claude_home=None, *, allow_queue=False):
+    return route_readiness(root, session, claude_home, allow_queue=allow_queue)
 
 
 def _peer_token(registration):
@@ -343,7 +489,7 @@ def _trace_marker(home, session, marker):
                     block.get("text", "") for block in content
                     if isinstance(block, dict) and block.get("type") == "text"
                 ] if isinstance(content, list) else []
-                if any(marker in text for text in texts if isinstance(text, str)):
+                if any(text.startswith(marker + " ") for text in texts if isinstance(text, str)):
                     return {"evidence": "original_trace_user_marker", "timestamp": row.get("timestamp")}
     except (OSError, ValueError, TypeError, AttributeError):
         pass
@@ -375,45 +521,73 @@ def _activation(receipt, reason):
             "next_action": "Activate the exact original Claude Desktop chat and submit a short attributed notice with notice_id; verify its marker/receipt. No CLI resume or permission changes are performed."}
 
 
-def _submit_legacy(root, identifier, session, steer=False, idle_only=False, claude_home=None):
+def _submit_legacy(root, identifier, session, steer=False, idle_only=False, claude_home=None, *, existing_only=False):
     if steer or idle_only:
         raise ValueError("Claude native candidate does not support steer or idle-only")
     session = _canonical_session(session)
     from src.runtime import messages
-    query = messages.handle(root, "wait", {"id": identifier, "timeout": 0})
-    item = query.get("message")
-    if query.get("status") != "received" or not item:
-        raise ValueError("This message is not in the local inbox")
+    if not existing_only:
+        query = messages.handle(root, "wait", {"id": identifier, "timeout": 0})
+        item = query.get("message")
+        if query.get("status") != "received" or not item:
+            raise ValueError("This message is not in the local inbox")
     notice_id = "wake-xdev-" + hashlib.sha256(f"claude\n{session}\n{identifier}".encode()).hexdigest()[:24]
     marker = f"[xdev external AI notice {notice_id}]"
-    with closing(_admissions(root)) as db:
-        previous = db.execute("SELECT home,admitted FROM admissions WHERE session=? AND message_id=?",
-                              (session, identifier)).fetchone()
-        override = claude_home or os.environ.get("XDEV_CLAUDE_HOME") or os.environ.get("CLAUDE_CONFIG_DIR")
-        if previous and not override:
-            home, registration, reason = Path(previous[0]), None, None
-        else:
-            home, registration, reason = _select_home(override, session)
+    with ExitStack() as resources:
+        db, previous = None, None
+        needs_ledger = True
+        if existing_only:
+            try:
+                (Path(root) / "state/claude-admissions.sqlite3").stat()
+            except FileNotFoundError:
+                needs_ledger = False
+        if needs_ledger:
+            db = resources.enter_context(closing(_admissions(root)))
+            previous = db.execute("SELECT home,admitted FROM admissions WHERE session=? AND message_id=?",
+                                  (session, identifier)).fetchone()
+        found = effective_root(session, claude_home, in_delivery_process=True,
+                               pinned_home=previous[0] if previous else None)
+        home, registration, reason = found["home"], found["registration"], found["reason"]
         receipt = {"client": "claude", "session": session, "message_id": identifier,
                    "notice_id": notice_id, "claude_home": str(home) if home is not None else None,
                    "model_status": "unverified"}
         if home is None:
+            if previous:
+                return _unknown(receipt)
+            if existing_only:
+                return None
+            if found["unverified_live"] and reason not in AMBIGUOUS_ROOT:
+                reason = "live_registration_unverified_version"
             return _activation(receipt, reason)
         if previous and os.path.normcase(previous[0]) != os.path.normcase(str(home)):
             return _unknown(receipt, error_code="CLAUDE_HOME_CONFLICT")
         if previous and previous[1]:
-            return {"ok": True, "status": "already_admitted", **receipt}
+            # Only a verified marker earns a receipt scope. The ledger alone
+            # still suppresses replay if the original transcript has rotated.
+            return {"ok": True, "status": "already_admitted", **receipt,
+                    **(_trace_marker(home, session, marker) or {})}
         confirmed = _trace_marker(home, session, marker)
         if confirmed:
-            with db:
-                db.execute("INSERT INTO admissions(session,message_id,home,notice_id,admitted) VALUES(?,?,?,?,1) "
-                           "ON CONFLICT(session,message_id) DO UPDATE SET admitted=1",
-                           (session, identifier, str(home), notice_id))
+            try:
+                if db is None:
+                    db = resources.enter_context(closing(_admissions(root)))
+                with db:
+                    db.execute("INSERT INTO admissions(session,message_id,home,notice_id,admitted) VALUES(?,?,?,?,1) "
+                               "ON CONFLICT(session,message_id) DO UPDATE SET admitted=1",
+                               (session, identifier, str(home), notice_id))
+            except (OSError, sqlite3.Error):
+                if not existing_only:
+                    raise
+                return {"ok": True, "status": "already_admitted", **receipt, **confirmed,
+                        "admission_ledger": "unverified", "retry_policy": "check_only_no_rewrite"}
             return {"ok": True, "status": "admitted", **receipt, **confirmed}
         if previous:
             return _unknown(receipt)
+        if existing_only:
+            return None
         if registration is None:
-            return _activation(receipt, reason or "no_live_registration")
+            return _activation(receipt, "live_registration_unverified_version" if found["unverified_live"]
+                               else reason or "no_live_registration")
         with db:
             reserved = db.execute("INSERT OR IGNORE INTO admissions(session,message_id,home,notice_id) VALUES(?,?,?,?)",
                                   (session, identifier, str(home), notice_id)).rowcount
@@ -434,13 +608,192 @@ def _submit_legacy(root, identifier, session, steer=False, idle_only=False, clau
     return _unknown(receipt, **written)
 
 
-def submit(root, identifier, session, steer=False, idle_only=False, claude_home=None):
+def observe_channel_receipt(root, directory, receipt, *, replayed=False):
+    """Learn only from this exact locally selected event after the host's explicit read."""
+    from src.adapters import official_channel, recipe_guidance, recipes
+    try:
+        request = official_channel._read(directory / "requests" / (receipt["notice_id"] + ".json"))
+        instance = request.get("recipe_instance")
+        if (any(request.get(k) != receipt.get(k) for k in ("schema", "client", "session", "notice_id", "message_id"))
+                or request.get("recipe_policy") not in recipe_guidance.POLICIES
+                or not isinstance(instance, str) or not re.fullmatch(r"[a-f0-9]{64}", instance)):
+            return
+        decision = recipes.record(root, "claude", receipt["session"], scope=RECIPE_SCOPE, baseline=BASELINE_RECIPE,
+                                  observed=CHANNEL_RECIPE, accepted=True, instance=instance,
+                                  message_id=receipt["message_id"], policy=request["recipe_policy"], replayed=replayed)
+        return decision.get("recipe_state")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, sqlite3.Error):
+        # Delivery remains acknowledged even if learning was unavailable.
+        return "history_unavailable"
+
+
+def channel_eligible(item, session, claude_home=None):
+    """A physical Claude address may use Channels only for the original authorised queue."""
+    if not item or claude_home or any(os.environ.get(key) for key in ROOT_VARIABLES):
+        return False
+    endpoint = item.get("recipient_endpoint") or {}
+    return (item.get("recipient_endpoint_source") == "envelope"
+            and endpoint.get("client") == "claude" and endpoint.get("session") == session
+            and endpoint.get("delivery") == "queue" and not endpoint.get("claude_home"))
+
+
+def registered_channel(root, session):
     from src.adapters import official_channel
+    return official_channel.inspect_registered(root, "claude", session)
+
+
+def _retired_delivery(session, identifier, *, queue_allowed, channel_retired, binding_uncertain):
+    """Explain the remaining routes for this original letter without submitting it."""
+    from src.adapters import recipe_guidance
+    result = {"ok": False, "session": session, "message_id": identifier,
+              "model_status": "unverified", "legacy_policy": "retired",
+              "queue_eligible_for_letter": queue_allowed, "channel_policy": "retired" if channel_retired else "permitted"}
+    if not queue_allowed or channel_retired:
+        return {**result, "status": "requires_activation", "error_code": "CLAUDE_RECIPE_RETIRED",
+                "diagnostic_code": "legacy_recipe_retired",
+                "channel_registration": "not_checked",
+                "next_action": "Review the local recipe selection and the delivery mode of this original letter.",
+                "recipe_feedback": recipe_guidance.feedback("claude", session, identifier,
+                    BASELINE_RECIPE, "unknown", "placement_not_supported")}
+
+    # A channel registration alone says nothing about the separately observed
+    # legacy host. Keep both facts for the recipient; only fixed reasons travel.
+    try:
+        found = effective_root(session, in_delivery_process=True)
+        host = observed_legacy_readiness(found)
+    except (OSError, ValueError):
+        found = {}
+        host = {"state": "incomplete", "reason": "discovery_incomplete"}
+    host_reason = host.get("reason")
+    if host_reason not in READINESS_DETAILS["reason"]:
+        host_reason = None
+    observation = {"state": host["state"]}
+    if host_reason:
+        observation["reason"] = host_reason
+    registration = found.get("registration")
+    if host["state"] == "ready" and isinstance(registration, dict) and registration.get("version") == VERSION:
+        observation["host_version"] = VERSION
+    result.update(host_check=observation, channel_registration="unverified" if binding_uncertain else "missing")
+    reason = "receiver_not_registered"
+    code = host_reason or "no_host_receiver"
+    error = "CHANNEL_SESSION_BINDING_REQUIRED"
+    expected, observed = CHANNEL_RECIPE, "missing-binding"
+    status = "requires_receiver_binding"
+    can_retry = True
+    action = "Load the documented Channels receiver in the exact original chat and check this letter's ID."
+    if binding_uncertain:
+        code, reason, can_retry = "channel_binding_unverified", "profile_unverified", False
+        error, observed = "CLAUDE_CHANNEL_REGISTRATION_UNVERIFIED", "unverified"
+        action = "Resolve the exact chat's Channels registration on the receiving device, then check this letter's ID."
+    elif host_reason == "live_registration_unverified_version":
+        reason = "host_contract_changed"
+        expected, observed = BASELINE_RECIPE, "unverified-live-version"
+    elif host["state"] in ("incomplete", "ambiguous"):
+        reason, can_retry = "profile_unverified", False
+        action = "Verify the selected original chat and its documented receiver, then check this letter's ID."
+    elif host_reason == "session_offline":
+        status = "requires_activation"
+        action = "Activate the original chat with its documented Channels receiver, then check this letter's ID."
+    return {**result, "status": status, "error_code": error,
+            "diagnostic_code": code, "next_action": action,
+            "recipe_feedback": recipe_guidance.feedback("claude", session, identifier,
+                expected, observed, reason, can_retry=can_retry)}
+
+
+def submit(root, identifier, session, steer=False, idle_only=False, claude_home=None, *, allow_registered_channel=False):
+    from src.adapters import official_channel, recipe_guidance, recipes
+    if steer or idle_only:
+        raise ValueError("Claude cannot verify steering or idle-only delivery")
+    session = _canonical_session(session)
+    pinned_profile = bool(claude_home or any(os.environ.get(key) for key in ROOT_VARIABLES))
+    learning = {}
+
     with official_channel.delivery_lock(root, identifier, session, client="claude"):
         previous = official_channel.channel_prior(root, identifier, session, client="claude")
         if previous is not None:
-            return {**previous, "backend_switch_blocked": True}
-        return _submit_legacy(root, identifier, session, steer, idle_only, claude_home)
+            if previous.get("admission_evidence") == "official_channel_receipt_tool":
+                reason = observe_channel_receipt(root, Path(root) / "state/official-channels/claude", previous, replayed=True)
+                if reason:
+                    learning["recipe_state"] = reason
+            return {**previous, "backend_switch_blocked": True, **learning}
+        # A profile override binds this address to a particular config root.
+        # SessionStart identifies a chat, but cannot attest that root.
+        prior_legacy = official_channel.legacy_prior(root, identifier, session, client="claude")
+        if prior_legacy is not None and prior_legacy.get("status") == "unknown":
+            return prior_legacy
+        preferences = {}
+        if not pinned_profile and prior_legacy is None:
+            preferences = recipe_route_states(root, session)
+            if preferences.get("recipe_state"):
+                learning["recipe_state"] = preferences["recipe_state"]
+            if learning.get("recipe_state") == "history_unavailable":
+                try:
+                    prior = _submit_legacy(root, identifier, session, existing_only=True)
+                except (OSError, ValueError, sqlite3.Error):
+                    return _unknown({"client": "claude", "session": session, "message_id": identifier},
+                                    error_code="CLAUDE_PRIOR_RECEIPT_UNVERIFIED", **learning)
+                if prior is not None:
+                    return {**prior, **learning}
+                diagnostic = recipe_guidance.feedback("claude", session, identifier,
+                             None, None, "recipe_policy_unverified", can_retry=True)
+                return {"ok": False, "status": "requires_activation", "submitted": False,
+                        "client": "claude", "session": session, "message_id": identifier,
+                        "model_status": "unverified", "error_code": "CLAUDE_RECIPE_POLICY_UNVERIFIED",
+                        "diagnostic_code": "recipe_policy_unverified", "next_action": diagnostic["inspection_checklist"][0],
+                        "recipe_feedback": diagnostic, **learning}
+        channel_allowed = allow_registered_channel and not pinned_profile and prior_legacy is None
+        receiver, binding_ambiguous = None, False
+        use_channel = False
+        if channel_allowed:
+            channel_state = preferences["channel"]
+            channel_allowed = channel_state != "retired"
+            if channel_allowed:
+                try:
+                    receiver = registered_channel(root, session)
+                except (OSError, ValueError):
+                    binding_ambiguous = True
+            use_channel = receiver and channel_state in ("canonical", "temporary")
+        if not use_channel and preferences.get("legacy") == "retired":
+            if not receiver:
+                result = _retired_delivery(session, identifier, queue_allowed=allow_registered_channel,
+                                           channel_retired=preferences["channel"] == "retired",
+                                           binding_uncertain=binding_ambiguous)
+                return {**result, **learning}
+            use_channel = True
+        if not use_channel:
+            if prior_legacy is None:
+                result = _submit_legacy(root, identifier, session, steer, idle_only, claude_home)
+            else:
+                result = _submit_legacy(root, identifier, session, steer, idle_only, claude_home,
+                                        existing_only=True) or prior_legacy
+            if result.get("evidence") == "original_trace_user_marker" and not pinned_profile:
+                try:
+                    decision = recipes.record(root, "claude", session, scope=RECIPE_SCOPE, baseline=BASELINE_RECIPE,
+                                              observed=BASELINE_RECIPE, message_id=identifier, accepted=True,
+                                              replayed=result.get("status") == "already_admitted")
+                    if decision.get("recipe_state"):
+                        learning["recipe_state"] = decision["recipe_state"]
+                except (OSError, ValueError, sqlite3.Error):
+                    learning["recipe_state"] = "history_unavailable"
+            result = {**result, **learning}
+            if result.get("status") != "requires_activation":
+                return result
+            diagnostic = result.get("diagnostic_code")
+            if diagnostic in AMBIGUOUS_ROOT or binding_ambiguous:
+                return result
+            if not receiver:
+                if diagnostic == "live_registration_unverified_version":
+                    result["recipe_feedback"] = recipe_guidance.feedback("claude", session, identifier,
+                        BASELINE_RECIPE, "unverified-live-version", "host_contract_changed", can_retry=channel_allowed)
+                # A missing or sleeping receiver is only a reachability observation.
+                return result
+        # The stored endpoint permits queue delivery, the exact host is
+        # registered, and neither backend has attempted this letter yet.
+        result = official_channel._submit_locked(root, identifier, session, client="claude",
+                         recipe_policy=recipe_guidance.policy_for("claude", session, identifier))
+        return {**result, **learning}
 
 
 if __name__ == "__main__":

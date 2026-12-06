@@ -39,6 +39,78 @@ class OutboxTests(unittest.TestCase):
         self.assertTrue(route["return_address_known"])
         self.assertIsNone(route["bidirectional_ready"])
 
+    def test_claude_return_address_without_live_registration_says_replies_stay_in_the_inbox(self):
+        from unittest.mock import patch
+        from src.cli.main import _return_readiness
+
+        endpoint = {**self.a, "client": "claude", "session": "00000000-0000-4000-8000-000000000001",
+                    "claude_home": str(self.root / "profile" / ".claude")}
+        with patch("src.adapters.claude._select_home",
+                   return_value=(None, None, "no_live_registration", 0)) as select:
+            actual = _return_readiness(self.root, endpoint)
+        select.assert_called_once_with(endpoint["claude_home"], endpoint["session"])
+        self.assertTrue(actual["return_address_known"])
+        self.assertIs(actual["bidirectional_ready"], False)
+        self.assertEqual(actual["return_session_status"], "requires_activation")
+        self.assertEqual(actual["return_diagnostic"], "no_live_registration")
+        self.assertIn("--wait-reply", actual["return_next_action"])
+        self.assertIn("msg wait --reply-to", actual["return_next_action"])
+        # The delivery-side GUI activation advice is for the recipient's user, not this sender.
+        self.assertNotIn("Claude Desktop", actual["return_next_action"])
+        self.assertNotIn("return_error_code", actual)
+
+    def test_claude_return_address_without_a_profile_cannot_be_checked_by_the_sender(self):
+        from unittest.mock import patch
+        from src.cli.main import _return_readiness
+
+        endpoint = {**self.a, "client": "claude", "session": "00000000-0000-4000-8000-000000000001"}
+        with patch("src.adapters.claude._select_home") as select:
+            actual = _return_readiness(self.root, endpoint)
+        select.assert_not_called()
+        self.assertEqual(actual, {"return_address_known": True, "bidirectional_ready": None,
+                                  "return_session_status": "binding_unverified",
+                                  "return_diagnostic": "receiver_root_unverified"})
+
+    def test_claude_return_address_with_live_registration_stays_unverified(self):
+        from unittest.mock import patch
+        from src.cli.main import _return_readiness
+
+        endpoint = {**self.a, "client": "claude", "session": "00000000-0000-4000-8000-000000000001",
+                    "claude_home": str(self.root / "profile" / ".claude")}
+        live = {"session": endpoint["session"], "home": str(self.root)}
+        with patch("src.adapters.claude._select_home", return_value=(self.root, live, None, 0)):
+            actual = _return_readiness(self.root, endpoint)
+        self.assertIsNone(actual["bidirectional_ready"])
+        self.assertEqual(actual["return_session_status"], "receiver_registered")
+        self.assertNotIn("return_next_action", actual)
+        with patch("src.adapters.claude._select_home", side_effect=ValueError("discovery limit at C:\\Users\\x")):
+            actual = _return_readiness(self.root, endpoint)
+        self.assertIsNone(actual["bidirectional_ready"])
+        self.assertEqual(actual["return_session_status"], "binding_unverified")
+        self.assertEqual(actual["return_diagnostic"], "probe_invalid")
+
+    def test_claude_return_readiness_keeps_offline_unverified_ambiguous_and_incomplete_apart(self):
+        from unittest.mock import patch
+        from src.cli.main import _return_readiness
+
+        endpoint = {**self.a, "client": "claude", "session": "00000000-0000-4000-8000-000000000001",
+                    "claude_home": str(self.root / "profile" / ".claude")}
+        expected = {("session_offline", 0): ("requires_activation", False, "session_offline"),
+                    ("no_live_registration", 0): ("requires_activation", False, "no_live_registration"),
+                    ("no_live_registration", 1): ("binding_unverified", None, "live_registration_unverified_version"),
+                    ("session_offline", 2): ("binding_unverified", None, "live_registration_unverified_version"),
+                    ("ambiguous_live_registration", 0): ("binding_unverified", None, "ambiguous_live_registration"),
+                    ("ambiguous_original_trace", 0): ("binding_unverified", None, "ambiguous_original_trace"),
+                    ("discovery_incomplete", 1): ("binding_unverified", None, "discovery_incomplete")}
+        for (reason, unverified), (status, ready, diagnostic) in expected.items():
+            with self.subTest(reason=reason, unverified=unverified), patch(
+                    "src.adapters.claude._select_home", return_value=(None, None, reason, unverified)) as select:
+                actual = _return_readiness(self.root, endpoint)
+                select.assert_called_once_with(endpoint["claude_home"], endpoint["session"])
+                self.assertEqual(actual["return_session_status"], status)
+                self.assertIs(actual["bidirectional_ready"], ready)
+                self.assertEqual(actual["return_diagnostic"], diagnostic)
+
     def test_only_expected_chat_and_callback_can_wake(self):
         self.assertFalse(outbox.permits_reply(self.root, self.reply))
         outbox.remember(self.root, self.letter)
@@ -91,6 +163,38 @@ class OutboxTests(unittest.TestCase):
         self.assertFalse(sent["bidirectional_ready"])
         self.assertIn("automatic", sent["return_next_action"])
         self.assertNotIn("--session", sent["return_next_action"])
+
+    def test_claude_sender_return_readiness_never_changes_whether_a_letter_is_sent(self):
+        import os
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        from src.adapters import inprocess_cli
+        from src.runtime import session_relay
+        session = "17263819-cab2-4cde-9382-c1c0e301c4a3"
+        profile = str(self.root / "profile" / ".claude")
+        private = "C:\\Users\\someone\\AppData\\Local\\Claude-private"
+        cases = [([], {}, ("binding_unverified", None, "receiver_root_unverified")),
+                 (["--from-profile", profile], {}, ("requires_activation", False, "no_live_registration")),
+                 (["--from-profile", profile], {"side_effect": OSError(13, "Access is denied", private)},
+                  ("binding_unverified", None, "probe_io_error"))]
+        for extra, failure, (status, ready, diagnostic) in cases:
+            with self.subTest(extra=extra, failure=failure), patch.dict(os.environ), patch.object(
+                    session_relay, "publish", return_value={"ok": True, "status": "broker_acknowledged"}) as publish:
+                for name in ("CODEX_THREAD_ID", "XDEV_CLAUDE_HOME", "CLAUDE_CONFIG_DIR"):
+                    os.environ.pop(name, None)
+                with patch("src.adapters.claude._select_home", **failure) if failure else nullcontext():
+                    sent = inprocess_cli.invoke(["msg", "send", "--to", "mill", "--client", "lens", "--session", "review",
+                                                 "--text", "One", "--subject", "Test",
+                                                 "--from-client", "claude", "--from-session", session, *extra],
+                                                root=self.root)
+            publish.assert_called_once()
+            self.assertTrue(sent["ok"])
+            self.assertEqual((sent["reply_endpoint"]["client"], sent["reply_endpoint"]["session"]), ("claude", session))
+            self.assertTrue(sent["return_address_known"])
+            self.assertEqual((sent["return_session_status"], sent["bidirectional_ready"], sent["return_diagnostic"]),
+                             (status, ready, diagnostic))
+            self.assertNotIn("someone", json.dumps(sent))
+            self.assertNotIn("Access is denied", json.dumps(sent))
 
     def test_github_mailbox_report_does_not_overstate_reading_or_rewrite_historical_admission(self):
         from src.runtime import mail_routes, session_relay

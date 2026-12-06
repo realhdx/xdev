@@ -44,6 +44,14 @@ release = root / "releases" / version
 if release.resolve() != release or not (release / "src" / "cli" / "main.py").is_file():
     raise SystemExit("xdev: active release is unavailable")
 os.environ["XDEV_HOME"] = str(root)
+if sys.argv[1:2] == ["antigravity-sidecar"]:
+    adapter = release / "src" / "adapters" / "antigravity.py"
+    if adapter.resolve() != adapter or not adapter.is_file():
+        raise SystemExit("xdev: the active release has no usable Antigravity sidecar")
+    del sys.argv[1]
+    # This stdlib-only host entry runs with the same arguments as the standalone script.
+    runpy.run_path(str(adapter), run_name="__main__")
+    raise SystemExit(0)
 dependencies = root / "deps"
 if dependencies.is_dir():
     sys.path.insert(0, str(dependencies))

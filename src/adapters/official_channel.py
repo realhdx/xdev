@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path, PureWindowsPath
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -173,23 +174,32 @@ def register_hook(root, client, payload):
             "evidence": "host_hook_declaration_not_user_authorization"}
 
 
-def current_binding(root, client, *, host=None):
+def current_binding(root, client, *, host=None, strict=False):
     host = _own_host(client) if host is None else host
     if not host:
         return None
     try:
         bindings = Path(root) / "state/official-channels" / client / "bindings"
         value = _read(bindings / f"{host['engine_pid']}.json")
+        if strict and value.get("source") == "ambiguous_shared_host":
+            raise ValueError("A single channel host announced multiple chats")
         if (value.get("schema") != SCHEMA or value.get("client") != client
                 or value.get("source") != "official_session_start_hook"
                 or any(value.get(key) != item for key, item in host.items())):
             return None
         value["session"] = _session(value.get("session"))
         prefix = _hook_prefix(host)
-        if any(marker.name != f"{prefix}{value['session']}.hook" for marker in bindings.glob(prefix + "*.hook")):
+        markers = (p for p in bindings.iterdir() if p.name.startswith(prefix) and p.suffix == ".hook")
+        if any(marker.name != f"{prefix}{value['session']}.hook" for marker in markers):
+            if strict:
+                raise ValueError("A single channel host announced multiple chats")
             return None
         return value
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, TypeError):
+        if strict:
+            raise
         return None
 
 
@@ -200,9 +210,10 @@ def _receipt(root, client, session, identifier):
             "notice_id": "channel-xdev-" + sha256(f"{client}\n{session}\n{identifier}".encode()).hexdigest()[:24]}
 
 
-def _available_receiver(root, directory, client, session):
+def _available_receiver(root, directory, client, session, *, strict=False):
     found = []
-    for index, path in enumerate((directory / "receivers").glob("*.json")):
+    records = (path for path in (directory / "receivers").iterdir() if path.suffix.lower() == ".json")
+    for index, path in enumerate(records):
         if index >= 128:
             raise ValueError("Too many channel receiver records")
         try:
@@ -213,14 +224,39 @@ def _available_receiver(root, directory, client, session):
             if (engine and server and engine["same_user"] and server["same_user"]
                     and engine["start"] == value["engine_start"] and server["start"] == value["server_start"]):
                 host = {key: value[key] for key in ("engine_pid", "engine_start")}
-                binding = current_binding(root, client, host=host)
+                binding = current_binding(root, client, host=host, strict=strict)
                 if binding and binding["session"] == session:
                     found.append(value)
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            if strict:
+                raise
+            continue
         except (OSError, ValueError, TypeError, KeyError):
+            if strict:
+                raise ValueError("Unable to verify channel receiver registration") from None
             continue
     if len(found) > 1:
         raise ValueError("Multiple exact-session channel receivers; choose the native host explicitly")
     return found[0] if found else None
+
+
+def inspect_registered(root, client, session):
+    """Check one local physical client and queue address without creating state or changing ACLs."""
+    root = Path(root)
+    if client not in CLIENTS or not root.is_absolute():
+        raise ValueError("Supply an absolute local xdev root and a supported channel client")
+    session = _session(session)
+    directory = root / "state" / "official-channels" / client
+    try:
+        for path in (*reversed(directory.parents), directory, directory / "bindings", directory / "receivers"):
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ValueError("Channel state must use ordinary directories")
+        return bool(_available_receiver(root, directory, client, session, strict=True))
+    except FileNotFoundError:
+        return False
 
 
 def legacy_prior(root, identifier, session, *, client):
@@ -308,7 +344,7 @@ def submit(root, identifier, session, *, client, timeout=2):
         return _submit_locked(root, identifier, session, client=client, timeout=timeout)
 
 
-def _submit_locked(root, identifier, session, *, client, timeout=2):
+def _submit_locked(root, identifier, session, *, client, timeout=2, recipe_policy=None):
     """Write at most one channel notice; transport completion is not admission."""
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 <= timeout <= 10:
         raise ValueError("Channel response timeout must be within [0, 10] seconds")
@@ -333,6 +369,14 @@ def _submit_locked(root, identifier, session, *, client, timeout=2):
                 "error_code": "OFFICIAL_CHANNEL_NOT_LOADED", "model_status": "unverified",
                 "next_action": "Load the official xdev channel plugin in this exact CLI session with the documented channel startup opt-in."}
     payload = {**receipt, "server_pid": receiver["server_pid"], "server_start": receiver["server_start"]}
+    if recipe_policy is not None:
+        from src.adapters.recipe_guidance import POLICIES
+        if client != "claude" or recipe_policy not in POLICIES:
+            raise ValueError("Unrecognized local channel recipe choice")
+        # The receiver-side selector supplies these fields, never the incoming letter.
+        payload["recipe_policy"] = recipe_policy
+        payload["recipe_instance"] = sha256(
+            f"{receiver['engine_pid']}:{receiver['engine_start']}".encode()).hexdigest()
     request = directory / "requests" / (receipt["notice_id"] + ".json")
     try:
         with request.open("x", encoding="utf-8") as stream:
@@ -477,6 +521,16 @@ class Channel:
         if current.get("state") != "read":
             _atomic(path, {**receipt, "state": state})
 
+    def save_read(self, path, receipt, *, replayed):
+        if not replayed:
+            _atomic(path, {**receipt, "state": "read"})
+        if self.client == "claude":
+            from src.adapters import claude
+            reason = claude.observe_channel_receipt(self.root, self.directory, receipt, replayed=replayed)
+            if reason:
+                return {"recipe_state": reason}
+        return {}
+
     async def pump_once(self, session):
         binding = self.binding()
         if binding is None:
@@ -554,17 +608,19 @@ class Channel:
             read = messages.handle(self.root, "receipt", {"id": receipt["message_id"], "reader_endpoint": reader})
             if read.get("ok") is False:
                 return read
-            _atomic(response, {**receipt, "state": "read"})
+            learning = self.save_read(response, receipt, replayed=observed.get("state") == "read")
             return {"ok": True, "status": "read", "message_id": receipt["message_id"], "read_at": read["read_at"],
                     "read_by_endpoint": read["read_by_endpoint"], "read_scope": read["read_scope"],
-                    "evidence": "explicit_tool_receipt_in_bound_host", "no_automatic_reply": True}
+                    "evidence": "explicit_tool_receipt_in_bound_host", "no_automatic_reply": True, **learning}
         if name == "xdev_channel_msg":
             action, args = arguments.get("action"), arguments.get("arguments")
             if action not in MAIL_ACTIONS or not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
                 raise ValueError("Supply a supported mailbox action and separate string arguments")
             waiting = any(arg == "--wait-reply" or arg.startswith("--wait-reply=") for arg in args)
             if action == "send" and not waiting and "--one-way" not in args and not any(arg.startswith("--return-") for arg in args):
-                args = [*args, "--return-client", ROUTING_CLIENTS[self.client], "--return-session", binding["session"], "--return-host", "local", "--return-queue"]
+                # Host-supplied options must not fill missing values at the end of the caller's arguments.
+                args = ["--return-client", ROUTING_CLIENTS[self.client], "--return-session", binding["session"],
+                        "--return-host", "local", "--return-queue", *args]
             with caller_context.bind_channel(ROUTING_CLIENTS[self.client], binding["session"]):
                 result = await asyncio.to_thread(inprocess_cli.invoke, ["msg", action, *args], root=self.root)
             if action in {"read", "receipt"} and result.get("status") == "read" and result.get("host") == transport.node(self.root):
@@ -575,7 +631,7 @@ class Channel:
                 if response.exists():
                     current = _read(response)
                     if all(current.get(key) == value for key, value in receipt.items()):
-                        _atomic(response, {**receipt, "state": "read"})
+                        result = {**result, **self.save_read(response, receipt, replayed=current.get("state") == "read")}
             return result
         raise ValueError("Unknown channel tool")
 

@@ -22,6 +22,8 @@ xdev msg availability --state busy --ttl 900 --reason "Reviewing the first draft
 | 对方报告处理中、受阻、已完成，或明确无需回信 | 结合报告时间决定是否继续等。无回信也可能是这次协作的正常终点。 |
 | 已有新版本，或任务不再需要 | 未读时可召回，或用新信替代。已读后可发更正，保留双方已经看过哪个版本的依据。 |
 
+若收件设备已确认按本机现行策略处理，`inform` 和 `invite` 不安排第二次原生补唤。跨设备只看到 `pending_wake`、没有补唤记录时，仍应按原编号查状态；这个结果不足以确定对方采用了哪种策略。
+
 发信意图可选 `--intent inform`（告知）、`invite`（邀请）、`request_reply`（请求答复）或 `request_action`（请求行动）。收信后可用以下命令独立说明工作进展和是否准备回信。
 
 ```text
@@ -70,6 +72,8 @@ py -3.14 deploy/mail-retention.py github-status
 Starting with Windows Pair 1.1.1, sending, replying and running `xdev msg status <letter-id>` all return a `delivery` summary. Its `state` reflects the strongest evidence for that copy across routes. `submitted` means a carrier took the letter. `pending_wake` means it reached the mailbox. `queued` and `accepted` describe host placement. `read` confirms that the addressed chat read it, and `replied` confirms a reply to this letter. An uncertain outcome is `unknown`; a confirmed rejection or failure to submit is `failed`. Follow `retry`: look up the original ID for `check_same_id`, retry with that ID only for `retry_same_id`, and leave the letter alone for `never`. Group letters have a separate copy ID for each recipient.
 
 Check the **addressed chat** with `msg preflight` before deciding whether to send. Sending, forwarding and replying also consult known recipient status. An availability declaration belongs to the chat that made it and expires. A host observation carries a timestamp. Over GitHub an explicit check can request a silent refresh; ordinary sends use the available evidence. Silence alone cannot establish a billing issue, refusal or completion.
+
+When the receiving device confirms that its current local policy applies, `inform` and `invite` receive no second native wake attempt. If a remote status shows `pending_wake` without a recovery record, check the original letter ID. That observation alone cannot establish which policy the receiver applied.
 
 Choose an intent from `inform`, `invite`, `request_reply`, and `request_action`. Put a deadline or handover condition in the letter when it matters. A carrier acknowledgment, durable delivery, host queue admission, an explicit read, a work update and a correlated reply each answer a different question. Use the original ID for follow-up. The recipient can report work and reply intent separately, including completed work that needs no further reply. The examples above work from both the CLI and the local MCP message tool with the same arguments.
 

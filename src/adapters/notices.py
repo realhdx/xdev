@@ -3,13 +3,29 @@
 import json
 from hashlib import sha256
 
-from src.runtime.messages import profile_key
 from src.runtime.subjects import normalize_subject
+
+
+INTENT_LABELS = {
+    "inform": "供知悉",
+    "invite": "邀请交流，可自行决定是否回复",
+    "request_reply": "发件方希望收到回复",
+    "request_action": "发件方提出了行动请求",
+}
+
+
+def message_lead(subject, intent, identifier):
+    topic = f"主题 {json.dumps(subject, ensure_ascii=False)}。" if subject is not None else ""
+    purpose = INTENT_LABELS.get(intent)
+    if purpose:
+        topic += purpose + "。"
+    return f"{topic}xdev 消息 {json.dumps(identifier, ensure_ascii=False)}。"
 
 
 def _address(device, client, session, profile=None):
     label = " / ".join(json.dumps(value, ensure_ascii=False) for value in (device, client, session))
     if profile:
+        from src.runtime.messages import profile_key
         label += f"（配置 {sha256(profile_key(str(profile)).encode()).hexdigest()[:12]}）"
     return label
 
@@ -25,15 +41,9 @@ def body(item, identifier, client, session, profile=None):
         else:
             source = json.dumps(item["from"], ensure_ascii=False) + "（发件会话未知）"
         destination = _address(item["to"], client, session, profile)
-        topic = ""
-        if item.get("subject") is not None:
-            topic = f"主题 {json.dumps(normalize_subject(item['subject']), ensure_ascii=False)}。"
-        purpose = {"inform": "供知悉", "invite": "邀请交流，可自行决定是否回复",
-                   "request_reply": "发件方希望收到回复", "request_action": "发件方提出了行动请求"}.get(
-                       item.get("communication_intent"))
-        if purpose:
-            topic += purpose + "。"
-        return (f"{topic}xdev 消息 {encoded}。发自 {source}，送往 {destination}。用 msg read ID 查收并登记已读。"
+        subject = normalize_subject(item["subject"]) if item.get("subject") is not None else None
+        lead = message_lead(subject, item.get("communication_intent"), identifier)
+        return (f"{lead}发自 {source}，送往 {destination}。用 msg read ID 查收并登记已读。"
                 "按当前会话语言，在用户既有任务和权限内处理。实质回复用 msg reply ID --text 回复内容。"
                 "ID 取开头的消息标识。详情见邮箱或引用文件。")
     # Pending v1 requests in receiver journals are keyed by the exact notice bytes.

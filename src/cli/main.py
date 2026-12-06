@@ -15,6 +15,7 @@ from src.runtime.device_names import REPORT_CARRIERS
 from src.adapters import sessions
 from src.adapters.delivery_contract import select_delivery, acceptance
 from src.cli import contact
+from src.cli.letters import read_body_file
 
 
 def _request(root, service, action, payload):
@@ -98,7 +99,14 @@ def _serve_one(root, *, mailbox_sender=None):
         if service == "msg" and action == "control":
             from src.runtime import mail_control_ssh
             return _emit(mail_control_ssh.receive(root, message.get("payload")))
-        return _emit(_request(root, service, action, message.get("payload", {})))
+        result = _request(root, service, action, message.get("payload", {}))
+        if (service, action) == ("ai", "notify"):
+            from src.runtime import mail_contact
+            diagnostic = mail_contact.native_recipe_signal(result)
+            result.pop("recipe_feedback", None)
+            if diagnostic:
+                result["recipe_feedback"] = diagnostic
+        return _emit(result)
     except (OSError, ValueError, RuntimeError) as exc:
         return _emit(_error(exc))
 
@@ -114,12 +122,15 @@ def _command(parser):
     parser.add_argument("argv", nargs=argparse.REMAINDER, metavar="-- EXECUTABLE ARGS")
 
 
-def _parser(parser_class=argparse.ArgumentParser):
+def _parser(parser_class=argparse.ArgumentParser, *, local_mail_input=True, defer_required_mail_args=False):
     parser = parser_class(prog="xdev", description="Exchange messages between named AI sessions and operate paired devices")
     product = json.loads((Path(__file__).resolve().parents[1] / "product.json").read_text(encoding="utf-8"))
     parser.add_argument("--version", action="version",
                         version=f"{product['product']} {product['version']} ({product['series']})")
     sub = parser.add_subparsers(dest="service", required=True)
+    guide = sub.add_parser("help", help="Choose a tool, set up xdev, or inspect a command")
+    guide.add_argument("topic", nargs="?", default="choose", help="choose, onboard, file, exec, job, msg, ai, recipe or surface")
+    guide.add_argument("operation", nargs="?", default="", help="Operation, or en/zh for choose and onboard")
     from src.runtime import surfaces
     surfaces.add_parser(sub)
     sub.add_parser("file", help="Remote file operations. See xdev file --help")
@@ -154,9 +165,11 @@ def _parser(parser_class=argparse.ArgumentParser):
     for command in (send, forward, reply):
         ai_delivery = command.add_mutually_exclusive_group()
         ai_delivery.add_argument("--steer", action="store_true", help="Request current-turn delivery on a supported receiver")
-        ai_delivery.add_argument("--queue", action="store_true", help="Explicitly allow delivery in a later turn")
+        ai_delivery.add_argument("--queue", action="store_true", help="Allow this letter to arrive in a later turn. Use --return-queue to select delayed replies to you.")
         ai_delivery.add_argument("--idle-only", action="store_true", help="Defer delivery while the target chat is active or unverified")
-    forward.add_argument("message_id")
+    # The mail tool checks required operands after argparse identifies unconsumed options.
+    id_nargs = "?" if defer_required_mail_args else None
+    forward.add_argument("message_id", nargs=id_nargs)
     send.add_argument("--forward-of", help="Forward this received letter through the standard send action")
     for command in (send, forward):
         command.add_argument("--intent", choices=contact.INTENTS,
@@ -172,14 +185,16 @@ def _parser(parser_class=argparse.ArgumentParser):
         command.add_argument("--as-device", action="store_true", help="Send as a device program without a chat identity")
         command.add_argument("--reply-to")
         command.add_argument("--kind", choices=("message", "reply", "receipt"), default="message")
+    for command in (send, forward, reply):
         command.add_argument("--return-client", type=sessions.client_name)
         command.add_argument("--return-session", help="Callback chat to notify on substantive replies")
         command.add_argument("--return-host", help="Return device name or alias (default: this device)")
         command.add_argument("--return-codex-home", help="Absolute Codex home for the return chat")
         command.add_argument("--return-claude-home", help="Absolute Claude home for the return chat")
         command.add_argument("--return-queue", action="store_true",
-                          help="Allow delayed native replies at this return chat")
+                          help="Accept delayed replies at this return address. Use --queue for delivery of this letter.")
         command.add_argument("--one-way", action="store_true", help="Explicitly send an AI notice without a return chat")
+    for command in (send, forward):
         command.add_argument("--wait-reply", type=float, metavar="SECONDS",
                           help="On a first message, return the peer's substantive reply in this same call (0-120 seconds)")
         command.add_argument("--delivery-report", action="store_true", help="Request a silent report of inbox delivery and host admission")
@@ -190,16 +205,23 @@ def _parser(parser_class=argparse.ArgumentParser):
         command.add_argument("--codex-home", help="Existing absolute Codex home on the recipient device; only --client codex")
         command.add_argument("--claude-home", help="Claude config home on the recipient device containing sessions/; only --client claude")
         source = command.add_mutually_exclusive_group()
-        source.add_argument("--text")
-        source.add_argument("--text-file", type=Path)
-        source.add_argument("--stdin", action="store_true")
+        source.add_argument("--text", help="Inline message body or forwarding comment; may contain line breaks")
+        if local_mail_input:
+            source.add_argument("--text-file", type=Path)
+            source.add_argument("--stdin", action="store_true")
+        else:
+            command.set_defaults(text_file=None, stdin=False)
         command.add_argument("--also", action="append", nargs=3, default=[], metavar=("DEVICE", "CLIENT", "SESSION"),
                              help="Also deliver a separate copy to this discussion member (repeatable)")
         command.add_argument("--also-profile", action="append", nargs=4, default=[],
                              metavar=("DEVICE", "CLIENT", "SESSION", "PROFILE"),
                              help="Address an additional chat in a specific profile")
-    reply.add_argument("message_id")
-    reply.add_argument("--text", required=True)
+    reply.add_argument("message_id", nargs=id_nargs)
+    reply_body = reply.add_mutually_exclusive_group(required=not defer_required_mail_args)
+    reply_body.add_argument("--text", help="Reply body; tool callers may pass multiline text directly")
+    if local_mail_input:
+        reply_body.add_argument("--text-file", type=Path, metavar="PATH",
+                                help="Read the reply from a local UTF-8 file (optional BOM), preserving line endings")
     reply.add_argument("--intent", choices=contact.INTENTS)
     reply.add_argument("--subject", help="Change the topic of this reply")
     reply.add_argument("--id", help="Stable ID for this reply")
@@ -276,13 +298,22 @@ def _parser(parser_class=argparse.ArgumentParser):
     subscriber.add_argument("--client", required=True, help="Local host application")
     subscriber.add_argument("--session", required=True, help="Existing original chat owned by the host")
     subscriber.add_argument("--profile", help="Local profile bound to that chat")
+    recipe = sub.add_parser("recipe", help="Inspect and manage the local adapter's learned delivery preferences")
+    recipe.add_argument("action", choices=("scopes", "list", "retire", "reopen", "release"))
+    recipe.add_argument("label", nargs="?", help="Exact recipe name; release requires the current primary name")
+    recipe.add_argument("--client", type=sessions.client_name, help="Client whose learned preferences to manage")
+    recipe.add_argument("--scope", help="Exact configuration scope from scopes; defaults to the client's built-in scope")
+    recipe.add_argument("--after-id", type=int, help="Continue a scopes listing from its returned cursor")
     ai = sub.add_parser("ai", help="Notify an existing local AI session about a received message")
     ai.add_argument("--client", type=sessions.client_name,
                     help="AI client (default: opencode); Codex uses its official queue without --resume")
     ai.add_argument("--session", help="Existing local client session ID; DSH also accepts its native session-UUID")
     ai.add_argument("--codex-home", help="Existing Codex home; defaults to XDEV_CODEX_HOME, CODEX_HOME or ~/.codex")
     ai.add_argument("--claude-home", help="Existing target Claude config home containing sessions/")
+    ai.add_argument("--recipe-policy", choices=("candidate", "temporary", "permanent"),
+                    help="Local CLI: recheck an addressed letter using its original delivery mode; learn only from verified admission")
     ai_action = ai.add_mutually_exclusive_group()
+    ai_action.add_argument("--check", action="store_true", help="Read-only readiness check for one identified local chat")
     ai_action.add_argument("--capabilities", action="store_true", help="Show static adapter contracts without probing hosts or sending")
     ai_action.add_argument("--discover", action="store_true", help="Find existing local chat addresses without reading messages or starting a model")
     ai_action.add_argument("--register", action="store_true", help="Register this Codex executor's own native receiver; never a different chat")
@@ -356,7 +387,22 @@ def _actor(origin, client=None, session=None, *, as_device=False, profile=None):
     return actor, source if actual else ("explicit" if declared else "unknown")
 
 
-def _return_endpoint(root, args, origin, actor=None):
+def _queue_only(client):
+    return sessions.descriptor(client).get("delivery_options") == ["queue"]
+
+
+def _legacy_callback(args, endpoint, received_at=None):
+    """Reconstruct the 1.1.2 callback solely to recognize an existing operation."""
+    if not endpoint or not endpoint.get("client"):
+        return endpoint
+    if received_at and not args.return_client:
+        return received_at
+    if args.return_queue or (not args.return_client and sessions.descriptor(endpoint["client"]).get("backend") == "official_mcp_channel"):
+        return endpoint
+    return {k: v for k, v in endpoint.items() if k != "delivery"}
+
+
+def _return_endpoint(root, args, origin, actor=None, *, received_at=None):
     from src.runtime import messages
     if args.wait_reply is not None:
         if not 0 <= args.wait_reply <= 120:
@@ -373,27 +419,57 @@ def _return_endpoint(root, args, origin, actor=None):
         return None
     if explicit and (client is None or session is None):
         raise ValueError("Return routing requires --return-client and --return-session")
-    if not explicit and actor and sessions.receiver_bound(root, actor["client"], actor["session"]):
+    if received_at and not explicit:
+        endpoint = {key: value for key, value in received_at.items() if key != "delivery"}
+        client, session = endpoint["client"], endpoint["session"]
+        from src.adapters import caller_context
+        caller = caller_context.current()
+        if (caller["source"] == "official_channel_hook" and caller["session"] == session
+                and sessions.descriptor(caller["client"]).get("physical_client") == client
+                and not (endpoint.get("claude_home") or endpoint.get("codex_home")
+                         or args.return_claude_home or args.return_codex_home)
+                and messages.matches_participant(actor, messages.normalize_participant(endpoint), exact=True, root=root)):
+            # The original addressee is this bound chat. Its own channel accepts queued callbacks.
+            client = endpoint["client"] = caller["client"]
+    elif not explicit and actor and sessions.receiver_bound(root, actor["client"], actor["session"]):
         from src.adapters import caller_context
         client = caller_context.current().get("client") or args.from_client or actor["client"]
         session = actor["session"]
     if client is None:
-        if args.return_codex_home or args.return_claude_home or args.return_queue:
+        if args.return_queue:
+            raise ValueError(
+                "--return-queue sets the placement of replies back to this chat. Check msg whoami; "
+                "if unidentified, supply this chat's verified --from-client and --from-session. "
+                "Set its return address with --return-client and --return-session. "
+                "--return-queue 用于后续回信。请核对本聊天的发件身份，缺回址时提供本聊天已核实的回信地址。")
+        if args.return_codex_home or args.return_claude_home:
             raise ValueError("Return profile requires an identified return chat")
         return None
-    device = transport.resolve(root, args.return_host) if args.return_host is not None else origin
-    endpoint = {"device": device, "client": client, "session": session}
-    if not explicit and actor:
-        endpoint.update({k: actor[k] for k in ("codex_home", "claude_home") if k in actor})
-    if args.return_queue or (not explicit and sessions.descriptor(client).get("backend") == "official_mcp_channel"):
+    if not received_at or explicit:
+        device = transport.resolve(root, args.return_host) if args.return_host is not None else origin
+        endpoint = {"device": device, "client": client, "session": session}
+        if not explicit and actor:
+            endpoint.update({k: actor[k] for k in ("codex_home", "claude_home") if k in actor})
+    if args.return_queue or _queue_only(client):
         endpoint["delivery"] = "queue"
     endpoint.update({key: value for key, value in (
         ("codex_home", args.return_codex_home), ("claude_home", args.return_claude_home)) if value is not None})
     return messages.normalize_reply_endpoint(endpoint)
 
 
-def _return_readiness(root, endpoint):
-    """Describe what the sender knows about the callback without waking a model."""
+_RETURN_INBOX_ONLY = ("This address's adapter will not try an automatic wake now; replies still reach this chat's inbox. "
+                     "On an initial letter, --wait-reply receives the response in this call. Later, check with "
+                     "msg wait --reply-to, or msg inbox with --as-client and --as-session.")
+# A failed probe reports a fixed code. Exception text can name local paths and is never returned.
+_PROBE_FAILURES = ((OSError, "probe_io_error"), (ValueError, "probe_invalid"))
+
+
+def _return_readiness(root, endpoint, *, refresh=False):
+    """Describe what the sender knows about the callback without waking a model.
+
+    Built-in clients answer through sessions.readiness; this function maps the adapter's state
+    onto the public fields and never names a client. Readiness never decides whether to send.
+    """
     if not endpoint:
         return {"return_address_known": False, "bidirectional_ready": False, "return_session_status": "no_address"}
     if endpoint.get("channel") == "tool_result":
@@ -402,24 +478,93 @@ def _return_readiness(root, endpoint):
     if not transport.directory(root).same(endpoint["device"], transport.node(root)):
         return result
     client = endpoint["client"]
-    if client == "dsh":
-        from src.adapters import dsh
+    official = (sessions.ADAPTERS.get(client) or {}).get("physical_client")
+
+    if official in {"claude", "workbuddy"}:
+        from src.adapters import official_channel
         try:
-            binding = dsh.receiver_binding(root, endpoint["session"])
-        except (OSError, ValueError) as exc:
-            return {**result, "return_session_status": "binding_unverified", "return_diagnostic": str(exc)}
-        if binding.get("binding_state", "").startswith("host_checks_"):
-            return {**result, "return_session_status": "host_resolves_on_delivery"}
-        result["bidirectional_ready"] = None if binding["bound"] else False
-        result["return_session_status"] = "receiver_registered" if binding["bound"] else "requires_receiver_binding"
-        if not binding["bound"]:
-            result.update(return_error_code=binding["error_code"], return_next_action=binding["next_action"])
-    elif client not in sessions.ADAPTERS:
-        if sessions.receiver_bound(root, client, endpoint["session"]):
-            result["return_session_status"] = "host_resolves_on_delivery"
-        else:
-            result.update(bidirectional_ready=False, return_session_status="no_host_receiver")
+            if official_channel.inspect_registered(root, official, endpoint["session"]):
+                return {**result, "return_session_status": "receiver_registered", "return_placement": "queue"}
+        except (ValueError, OSError):
+            return {**result, "return_session_status": "binding_unverified", "return_diagnostic": "probe_invalid"}
+        return {**result, "bidirectional_ready": False, "return_session_status": "requires_activation",
+                "return_diagnostic": "no_live_registration"}
+    if client not in sessions.ADAPTERS:
+        # Look only at local grants. Running a catalog would start another process
+        # for each ordinary letter, and is unnecessary until delivery.
+        from src.adapters import host_catalog, portable
+        try:
+            if portable.explicit(root, client, endpoint["session"]) is not None:
+                result["return_session_status"] = "host_resolves_on_delivery"
+            elif not host_catalog.sources(root, client):
+                result.update(bidirectional_ready=False, return_session_status="no_host_receiver")
+            # With a catalog grant, only the host can resolve the original chat.
+        except (OSError, ValueError):
+            result.update(return_session_status="binding_unverified", return_diagnostic="probe_invalid")
+        return result
+    profile = sessions.ADAPTERS[client].get("profile_field")
+    try:
+        selected_profile = endpoint.get(profile) if profile else None
+        options = {"refresh": True} if refresh else {}
+        if client == "claude" and endpoint.get("delivery") == "queue":
+            options["allow_queue"] = True
+        probe = sessions.readiness(root, client, endpoint["session"], selected_profile, **options)
+    except Exception as exc:  # Advisory only: a failed probe never blocks or changes the send.
+        code = next((code for kind, code in _PROBE_FAILURES if isinstance(exc, kind)), "probe_error")
+        return {**result, "return_session_status": "binding_unverified", "return_diagnostic": code}
+    state = probe["state"]
+    if probe.get("excluded_route"):
+        result["return_policy_excludes"] = probe["excluded_route"]
+    if probe.get("queue_registration"):
+        result["return_queue_registration"] = probe["queue_registration"]
+    if state == "ready":
+        if probe.get("resolution") == "registered_official_queue":
+            result["return_placement"] = "queue"
+        if probe.get("resolution") == "recent_exact_inspection":
+            result["return_observation"] = "recent_exact_inspection"
+        # Registered only shows that a wake can be attempted; admission stays unverified.
+        result["return_session_status"] = ("host_resolves_on_delivery" if probe.get("resolution") == "host_checks_on_delivery"
+                                           else "receiver_registered")
+    elif state == "not_ready":
+        # binding_unverified keeps its 1.1.2 meaning: the route is unverifiable, so bidirectional_ready stays null.
+        if probe["status"] != "binding_unverified":
+            result["bidirectional_ready"] = False
+        result.update(return_session_status=probe["status"],
+                      return_next_action=probe.get("next_action") or _RETURN_INBOX_ONLY)
+        result.update({out: probe[key] for out, key in (("return_error_code", "error_code"), ("return_diagnostic", "reason"))
+                       if key in probe})
+    elif state in ("ambiguous", "incomplete"):
+        result.update(return_session_status="binding_unverified", return_diagnostic=probe.get("reason") or state)
     return result
+
+
+def _describe_receiver(root, client, session, readiness):
+    from src.adapters.recipe_guidance import basic_check
+    reason = readiness.get("return_diagnostic")
+    detail = {"status": readiness.get("return_session_status"), "reason": reason}
+    check = basic_check(client, session, detail, side="local", root=root)
+    if readiness.get("return_queue_registration"):
+        check["queue_registration"] = readiness["return_queue_registration"]
+        if reason:
+            check["reason"] = reason
+    if readiness.get("return_policy_excludes"):
+        check["policy_excludes"] = readiness["return_policy_excludes"]
+        if reason:
+            check["reason"] = reason
+        if reason == "legacy_recipe_retired":
+            check.update(stage="policy", observation="route_retired",
+                         inspect=["Review this receiver's local choices with xdev recipe list --client claude."])
+    if readiness.get("return_placement") == "queue":
+        check["placement"] = "queue"
+    return check
+
+
+def _return_view(root, endpoint):
+    readiness = _return_readiness(root, endpoint)
+    status = readiness["return_session_status"]
+    if status in {"requires_receiver_binding", "requires_activation", "no_host_receiver", "binding_unverified"}:
+        readiness["receiver_check"] = _describe_receiver(root, endpoint["client"], endpoint["session"], readiness)
+    return readiness
 
 
 def _relay_carrier(name):
@@ -470,7 +615,7 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
     target = transport.resolve(root, args.to) if args.to is not None else None
     author, identity_source = _actor(origin, args.from_client, args.from_session, as_device=args.as_device,
                                      profile=args.from_profile)
-    return_endpoint = _return_endpoint(root, args, origin, author)
+    received_at = None
     client, session, codex_home = args.client, args.session, args.codex_home
     claude_home = args.claude_home
     route = None
@@ -478,6 +623,9 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
         route = messages.resolve_reply_route(root, args.reply_to, kind=args.kind, recipient=target)
         if not route["ok"]:
             # No blind fallback to a device inbox for a purported conversation reply.
+            if route.get("error_code") == "REPLY_SOURCE_NOT_FOUND":
+                route["error_message"] = "Check the original message ID in the receiving chat's xdev notice or inbox. Use msg reply with that ID."
+                route["hint_zh"] = "在收到通知的原聊天核对通知或收件箱中的原信编号，再用 msg reply 原信编号 回复。"
             return {**route, "id": args.id, "inbox_status": "not_attempted",
                     "session_status": "not_attempted", "session_accepted": False}
         expected = route.get("original_recipient_identity")
@@ -485,7 +633,11 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
             if not messages.matches_participant(author, expected, root=root):
                 return {"ok": False, "id": args.id, "status": "requires_sender_identity",
                         "error_code": "REPLY_SENDER_MISMATCH" if author else "REPLY_SENDER_REQUIRED",
-                        "error_message": "Reply from the addressed chat. Supply --from-client/--from-session for an unbound caller and --from-profile for a profile-qualified address.",
+                        "source_message_id": args.reply_to,
+                        "error_message": ("Check msg whoami and reply from the chat the original letter addressed."
+                                          if author else "Check msg whoami. Supply the receiving chat's verified --from-client and --from-session, and --from-profile if its address includes a profile."),
+                        "hint_zh": ("请在原信指定的收件聊天中用 msg whoami 核对身份，再沿原信回复。"
+                                    if author else "请先用 msg whoami 核对本聊天身份，填入已核实的发件客户端和会话编号。原地址含配置档时还须指定 --from-profile。"),
                         "inbox_status": "not_attempted", "session_accepted": False}
         if route.get("notify_endpoint"):
             endpoint = route["notify_endpoint"]
@@ -505,18 +657,14 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
             if endpoint.get("delivery") == "queue" and not (args.steer or args.idle_only):
                 args.queue = True
             codex_home, claude_home = endpoint.get("codex_home"), endpoint.get("claude_home")
-            inherited = route.get("return_endpoint")
-            if not (args.one_way or args.return_client):
-                return_endpoint = inherited or return_endpoint
+            received_at = route.get("return_endpoint")
         elif route["status"] == "tool_result":
             if client or session or codex_home or claude_home or args.steer or args.queue or args.idle_only:
                 raise ValueError("A waiting caller receives replies through its original tool call")
             if args.transport == "nats":
                 raise ValueError("A tool-result reply needs confirmed device delivery; use auto or ssh")
             target = route["target_device"]
-            inherited = route["return_endpoint"]
-            if not (args.one_way or args.return_client):
-                return_endpoint = inherited or return_endpoint
+            received_at = route["return_endpoint"]
         else:
             # Receipts deliberately do not wake a model, including when flags were supplied.
             if client is not None or session is not None or args.steer or args.queue or args.idle_only:
@@ -529,7 +677,11 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
             if target is not None and not transport.directory(root).same(target, receipt_target):
                 raise ValueError("Receipt destination conflicts with its original message")
             target = receipt_target
-            return_endpoint = None
+    return_endpoint = _return_endpoint(root, args, origin, author, received_at=received_at)
+    if args.kind == "receipt":
+        return_endpoint = None
+    if getattr(args, "legacy_group_callback", False):
+        return_endpoint = _legacy_callback(args, return_endpoint, received_at)
     if target is None:
         raise ValueError("Provide --to or a --reply-to with a stored callback")
     target = transport.resolve(root, target)
@@ -558,23 +710,28 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
                     "host": target, "recipient_identity": _address(target, client, session, codex_home or claude_home),
                     "inbox_status": "not_attempted", "session_status": "not_attempted",
                     "current_turn_accepted": False, "session_accepted": False,
-                    "next_action": "The sending adapter does not support the selected mode. Check the exact address with msg preflight and inspect sender_adapter_modes; choose delayed delivery only if appropriate."}
+                    **contact.unsupported_mode_guidance(client, args.reply_to, args.id)}
         if args.transport == "nats":
             raise ValueError("For an addressed chat choose auto, direct, ssh, relay, sqs or github")
         if return_endpoint is None and not args.one_way:
             return {"ok": False, "status": "requires_return_binding", "error_code": "RETURN_ENDPOINT_REQUIRED",
-                    "error_message": "This host did not identify the sender chat. Use --wait-reply SECONDS for a bounded exchange, supply --return-client and --return-session for native callbacks, or explicitly use --one-way.",
+                    "error_message": (("Check msg whoami. If the host cannot identify this chat, supply its verified --from-client and --from-session. "
+                                       if author is None and not args.as_device else "") +
+                                      "For a missing return route, supply --return-client and --return-session, use --wait-reply SECONDS on a first letter, or choose --one-way."),
+                    "hint_zh": (("用 msg whoami 核对本聊天；宿主无法识别时，填入已核实的 --from-client 和 --from-session。"
+                                 if author is None and not args.as_device else "") +
+                                "缺回信地址时可指定 --return-client 与 --return-session，首封信可用 --wait-reply 限时等回信，单向告知可用 --one-way。"),
                     "id": args.id, "inbox_status": "not_attempted", "session_status": "not_attempted",
                     "session_accepted": False}
         if author is None and not args.as_device:
             return {"ok": False, "status": "requires_sender_identity", "error_code": "SENDER_SESSION_REQUIRED",
                     "id": args.id, "inbox_status": "not_attempted", "session_accepted": False,
-                    "error_message": "Supply --from-client and --from-session for this chat. A device program may use --as-device."}
+                    "error_message": "Check msg whoami. Supply the verified --from-client and --from-session for this chat. A device program may use --as-device.",
+                    "hint_zh": "用 msg whoami 核对本聊天的身份，填入已核实的 --from-client 和 --from-session 后使用同一封信的编号提交。"}
     if args.text is not None:
         raw = args.text
     elif args.text_file:
-        with args.text_file.open(encoding="utf-8-sig") as source:
-            raw = source.read(65537)
+        raw = read_body_file(args.text_file)
     else:
         raw = sys.stdin.read(65537)
     if len(raw) > 65536:
@@ -615,6 +772,21 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
         envelope["letter_attachment"] = attachment
     if group is not None:
         envelope["group"] = group
+    from src.runtime import mail_routes, outbox
+    if (received_at and return_endpoint and not args.return_client and
+            return_endpoint.get("client") != received_at["client"]):
+        # Earlier ordinary replies from this same channel used its physical address.
+        old = {k: v for k, v in received_at.items() if k != "delivery"}
+        if args.return_queue:
+            old["delivery"] = "queue"
+        if outbox.matches_previous_callback(root, envelope, old):
+            return_endpoint = envelope["reply_endpoint"] = {**old, "device": transport.resolve(root, old["device"])}
+    if (return_endpoint and return_endpoint.get("client") and
+            not (args.return_queue or args.return_codex_home or args.return_claude_home)):
+        previous = _legacy_callback(args, return_endpoint, received_at)
+        if previous != return_endpoint and outbox.matches_previous_callback(root, envelope, previous):
+            return_endpoint = {**previous, "device": transport.resolve(root, previous["device"])}
+            envelope["reply_endpoint"] = return_endpoint
     if attachment is not None or group is not None:
         if args.transport == "nats":
             raise ValueError("Use auto, direct, ssh, relay, sqs or github for a forwarded letter or discussion")
@@ -622,14 +794,15 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
         if len(json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 1_000_000:
             raise ValueError("The complete letter exceeds the transport limit; send larger files separately")
     participants = {"sender_endpoint": author, "sender_identity_source": identity_source, "recipient_identity": destination,
-                    "subject": subject, **_return_readiness(root, return_endpoint)}
+                    "subject": subject, **_return_view(root, return_endpoint)}
+    if return_endpoint and return_endpoint.get("delivery") == "queue":
+        participants["return_delivery_mode"] = "queue"
     notification = None
     if notify:
         notification = {"id": envelope["id"], "client": client, "session": session}
         notification.update({k: v for k, v in (("codex_home", codex_home), ("claude_home", claude_home),
                                                ("steer", steer), ("idle_only", idle_only),
                                                ("force_queue", spec.get("force_queue_option") and args.queue)) if v})
-    from src.runtime import mail_routes, outbox
     tool_reply = route is not None and route["status"] == "tool_result"
     routes = mail_routes.candidates(root, target, args.transport, delivery_report=args.delivery_report,
                                    legacy_mail=not (notify or tool_reply or attachment or group))
@@ -668,6 +841,10 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
         result = submit(routes[0])
     else:
         result = mail_routes.send(root, target, envelope["id"], routes, submit, reconcile=partial(submit, lookup=True))
+    attempt = mail_contact.native_attempt(result)
+    if attempt:
+        # Stable codes and times survive the pending_wake cleanup below and are stored with the send.
+        result = {**result, "native_attempt": attempt}
     mail_contact.after_send(root, envelope["id"], result)
     delivery = result.get("inbox_delivery", result)
     received_intent = (delivery.get("message") or {}).get("communication_intent")
@@ -683,15 +860,18 @@ def _submit_letter(root, args, *, attachment=None, group=None, linked_to=None):
     if verdict["state"] in {"read", "replied", "withdrawn", "pending_wake"}:
         result = dict(result)
         result.update(ok=True, submission_status=result["status"], status=verdict["state"])
-        # Keep the native error in its per-channel record. Its remediation does not
-        # describe the aggregate outcome, and must not instruct the caller to resubmit.
+        # Keep the native error in its per-channel record and its codes in native_attempt. Its
+        # remediation does not describe the aggregate outcome, and must not instruct the caller to resubmit.
         for field in ("error_code", "error_message", "next_action"):
             result.pop(field, None)
         if verdict["state"] == "pending_wake":
-            if result.get("wake_recovery", {}).get("worker") in {"started", "running"}:
-                result["next_action"] = "The recipient scheduled a native wake for this letter. Check its original ID for admission or a reply."
-            else:
-                result["next_action"] = "Query msg status with this message ID. The recipient mailbox has the letter."
+            result["next_action"] = contact.PENDING_WAKE_NEXT
+            if target == origin:
+                from src.runtime import wake_recovery
+                result["recipient_wake"] = wake_recovery.schedule(root, envelope["id"], route="local") or {"state": "not_found"}
+    if "receiver_check" in participants:
+        # A reused carrier route can return an earlier receipt without invoking submit.
+        result = {**result, "receiver_check": participants["receiver_check"]}
     return {**result, "delivery": verdict, "preflight": preflight, "communication_intent": args.intent,
             "intent_delivery": "unspecified" if args.intent is None else
                                "recipient_copy_confirmed" if received_intent == args.intent else "unverified"}
@@ -789,7 +969,85 @@ def _parse_and_run(root, argv, *, parser=None):
         return xdev_file.main(argv[1:], root=root)
     parser = parser or _parser()
     args = parser.parse_args(argv)
-    if args.service in {"ai", "msg"} and (root / "state/wake-recovery.sqlite3").is_file():
+    if args.service == "help":
+        from src.adapters.inprocess_cli import help_text
+        from src.runtime.cli_result import collecting
+        guide = help_text(args.topic, args.operation, local_mail_input=not collecting())
+        if collecting():
+            return _emit({"ok": True, "help": guide})
+        print(guide)
+        return 0
+    if args.service == "recipe":
+        from src.adapters import recipes
+        from src.runtime.cli_result import collecting
+        if collecting() and args.action not in ("list", "scopes"):
+            raise ValueError("Changing learned preferences requires the receiving device's local CLI")
+        if args.action == "scopes":
+            if args.label is not None or args.scope is not None:
+                raise ValueError("Use scopes with an optional client filter and --after-id cursor")
+            return _emit(recipes.list_scopes(root, client=args.client, after_id=args.after_id or 0))
+        if not args.client or args.after_id is not None:
+            raise ValueError("Select one client with --client; --after-id applies to scopes only")
+        if (args.action == "list") != (args.label is None):
+            raise ValueError("Use list without a label. For a change, use the exact name shown by list")
+        spec = sessions.descriptor(args.client)
+        scope = args.scope if args.scope is not None else spec.get("recipe_scope")
+        if not scope:
+            raise ValueError("This adapter has no default learning scope. Use recipe scopes for stored scopes")
+        baseline = spec.get("recipe_baseline") if scope == spec.get("recipe_scope") else None
+        return _emit(recipes.manage(root, args.client, scope=scope, baseline=baseline, action=args.action, label=args.label))
+    recipe_history_unavailable = False
+    if args.service == "ai" and args.check:
+        if (not args.client or not args.session or args.id or args.recipe_policy or args.steer or args.idle_only):
+            raise ValueError("Check one local receiver using --client and --session, with an optional matching profile")
+        session = sessions.canonical_session(args.client, args.session)
+        spec = sessions.descriptor(args.client)
+        profile = spec.get("profile_field")
+        if any(value is not None and key != profile for key, value in
+               (("codex_home", args.codex_home), ("claude_home", args.claude_home))):
+            raise ValueError("This receiver does not use the selected profile option")
+        endpoint = _address(transport.node(root), args.client, session, getattr(args, profile) if profile else None)
+        endpoint["client"] = args.client
+        if args.queue:
+            endpoint["delivery"] = "queue"
+        readiness = _return_readiness(root, endpoint, refresh=True)
+        check = _describe_receiver(root, args.client, session, readiness)
+        return _emit({"ok": True, "status": check["observation"], "client": args.client,
+                      "session": session, "receiver_check": check, "model_calls": 0})
+    if args.service == "ai" and args.recipe_policy:
+        from src.runtime.cli_result import collecting
+        if collecting() or args.discover or args.capabilities or args.register:
+            raise ValueError("Recipe policy selection is available only for an addressed letter in the receiving device's local CLI")
+        if (not (args.id and args.client and args.session) or args.queue or args.steer or args.idle_only
+                or args.codex_home is not None or args.claude_home is not None):
+            raise ValueError("Supply the original ID, client and session; the recipe recheck preserves the original delivery mode")
+        if not sessions.descriptor(args.client).get("recipe_policies"):
+            raise ValueError("This adapter does not support local recipe selection")
+        from src.runtime import messages
+        item = messages.handle(root, "wait", {"id": args.id, "timeout": 0}).get("message") or {}
+        endpoint = item.get("recipient_endpoint") or {}
+        if (item.get("envelope_version") != 2 or item.get("recipient_endpoint_source") != "envelope"
+                or not item.get("recipient_identity") or item.get("withdrawn_at") or item.get("content_archived")
+                or item.get("kind") == "receipt"
+                or not transport.directory(root).same(endpoint.get("device"), transport.node(root))
+                or endpoint.get("client") != args.client
+                or endpoint.get("session") != sessions.canonical_session(args.client, args.session)):
+            raise ValueError("Recipe selection requires the exact addressed chat and existing local inbox letter")
+        args.session = endpoint["session"]
+        args.codex_home, args.claude_home = (endpoint.get(key) for key in ("codex_home", "claude_home"))
+        args.queue = endpoint.get("delivery") == "queue"
+        scope = sessions.descriptor(args.client).get("recipe_scope")
+        if scope and not (args.codex_home or args.claude_home):
+            from src.adapters import recipes
+            choice = recipes.apply_confirmed(root, args.client, args.session, args.id,
+                                             scope=scope, policy=args.recipe_policy)
+            if choice is not None and choice.get("recipe_state") == "history_unavailable":
+                recipe_history_unavailable = True
+            elif choice is not None:
+                return _emit({"ok": True, "status": "existing_admission_checked", "id": args.id,
+                              "recipe": choice, "host_submissions": 0})
+    if (args.service in {"ai", "msg"} and getattr(args, "action", None) != "whoami"
+            and (root / "state/wake-recovery.sqlite3").is_file()):
         from src.runtime import wake_worker
         wake_worker.resume(root)
     if args.service == "msg" and args.action == "send":
@@ -800,6 +1058,11 @@ def _parse_and_run(root, argv, *, parser=None):
         elif args.text is None and args.text_file is None and not args.stdin:
             parser.error("Supply --text, --text-file or --stdin")
     if args.service == "msg" and args.action == "reply":
+        if args.text is None:
+            # Resolve the body once so the automatic ID and the delivered bytes agree.
+            args.text = read_body_file(args.text_file, newline="")
+            if len(args.text) > 65536:
+                raise ValueError("Message text exceeds 65,536 characters. Send the file separately.")
         audience = args.audience
         expanded = ["msg", "send", "--kind", "reply", "--reply-to", args.message_id, "--text=" + args.text]
         if args.id is None:
@@ -821,13 +1084,14 @@ def _parse_and_run(root, argv, *, parser=None):
             key = json.dumps(parts, sort_keys=True,
                              ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             args.id = "reply-" + hashlib.sha256(key).hexdigest()
-        for field in ("id", "from_client", "from_session", "from_profile", "subject", "transport", "intent"):
+        for field in ("id", "from_client", "from_session", "from_profile", "subject", "transport", "intent",
+                      "return_host", "return_client", "return_session", "return_codex_home", "return_claude_home"):
             value = getattr(args, field)
             if value is not None:
                 expanded.extend(["--" + field.replace("_", "-"), value])
         if args.delivery_report:
             expanded.append("--delivery-report")
-        for mode in ("steer", "queue", "idle_only"):
+        for mode in ("steer", "queue", "idle_only", "return_queue", "one_way"):
             if getattr(args, mode):
                 expanded.append("--" + mode.replace("_", "-"))
         args = parser.parse_args(expanded)
@@ -837,7 +1101,7 @@ def _parse_and_run(root, argv, *, parser=None):
     # CLI executors carry their own host context. Shared MCP servers must use
     # the per-call context established by xdev_msg instead of process env.
     from src.runtime.cli_result import collecting
-    passive = getattr(args, "discover", False) or (args.service == "msg" and args.action in {"events", "host-events"})
+    passive = args.service == "who" or getattr(args, "discover", False) or (args.service == "msg" and args.action in {"events", "host-events"})
     if args.service != "surface" and not passive and not collecting() and os.environ.get("CODEX_THREAD_ID"):
         _register_caller(root)
     values = vars(args).copy()
@@ -850,6 +1114,16 @@ def _parse_and_run(root, argv, *, parser=None):
         result = surfaces.guide(result, action, args.provider, host, values.get("target"))
     elif service == "who":
         result = _call(root, host, "system", "who", {})
+        result.pop("receiver_check", None)
+        # The selected host identifies a device. Only the actual caller identifies our chat.
+        try:
+            endpoint, _ = _actor(transport.node(root))
+        except ValueError:
+            endpoint = None
+        if endpoint:
+            check = _return_view(root, endpoint).get("receiver_check")
+            if check:
+                result["receiver_check"] = check
         if result.get("ok") and host != "local" and not transport.directory(root).same(host, result["device"]):
             raise ValueError("The peer reported a different device name; check both address mappings")
     elif service == "exec":
@@ -895,7 +1169,7 @@ def _parse_and_run(root, argv, *, parser=None):
         endpoint, source = _actor(origin)
         result = {"ok": True, "device": origin, "sender_endpoint": endpoint,
                   "sender_identity_source": source, "status": "identified" if endpoint else "device_only",
-                  **_return_readiness(root, endpoint)}
+                  **_return_view(root, endpoint)}
     elif service == "msg" and args.action in {"send", "forward"}:
         from src.cli import letters
         if args.action == "forward" or args.also or args.also_profile or getattr(args, "audience", "callback") != "callback":
@@ -950,7 +1224,8 @@ def _parse_and_run(root, argv, *, parser=None):
                 ("codex_home", args.codex_home), ("claude_home", args.claude_home)) if value is not None})
         elif args.codex_home or args.claude_home:
             raise ValueError("Recipient profile requires --client and --session")
-        result = messages.bind_reply_endpoint(root, args.id, endpoint, recipient_endpoint=recipient)
+        result = messages.bind_reply_endpoint(root, args.id, endpoint, recipient_endpoint=recipient,
+                                              queue_default=not args.return_queue and _queue_only(args.return_client))
     elif service == "ai":
         if args.register:
             if args.id or args.capabilities or args.codex_home or args.claude_home or args.steer or args.idle_only or args.queue:
@@ -990,7 +1265,14 @@ def _parse_and_run(root, argv, *, parser=None):
                 notice.update({k: v for k, v in (("steer", steer), ("idle_only", args.idle_only),
                               ("codex_home", args.codex_home), ("claude_home", args.claude_home),
                               ("force_queue", spec.get("force_queue_option") and args.queue)) if v})
-                native = session_relay.notify_local(root, notice, selected_mode=requested_mode)
+                if args.recipe_policy:
+                    from src.adapters.recipe_guidance import local_choice
+                    with local_choice(args.client, args.session, args.id, args.recipe_policy):
+                        native = session_relay.notify_local(root, notice, selected_mode=requested_mode)
+                    if recipe_history_unavailable:
+                        native = {**native, "recipe_state": "history_unavailable"}
+                else:
+                    native = session_relay.notify_local(root, notice, selected_mode=requested_mode)
                 delivery_receipt = acceptance(native, requested_mode, spec)
                 scope = delivery_receipt["scope"]
                 result = {**native, "requested_delivery_mode": requested_mode,

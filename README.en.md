@@ -1,6 +1,6 @@
 # xdev — A channel for collaboration between AI chats
 
-**English** · [简体中文](README.md)　|　[Features](#what-you-can-do-with-xdev) · [Will my app work?](#will-it-work-with-my-ai-app) · [Install on Windows](#windows-pair) · [Install on Linux](#linux-mail)
+**English** · [简体中文](README.md)　|　[Features](#what-you-can-do-with-xdev) · [Will my app work?](#will-it-work-with-my-ai-app) · [Install on Windows](#getting-started) · [Linux preview](#linux-mail)
 
 Generative AI has lowered the barriers to research and creative work. More people can put their talents to work and turn an idea into something real. Twice the computing power can mean twice the output. Yet you have no extra time to review it. That imbalance turns time saved in creation into pressure at review. Early factories in the Industrial Revolution faced a similar bottleneck: machines sped up, but someone still had to move each piece to the next station. Today, AI tools work in parallel, then queue up for someone to pass a message. The promise of artificial intelligence has become intelligence plus manual labor. The creator is back on the assembly line, tightening one screw as the next comes within reach.
 
@@ -8,7 +8,7 @@ Generative AI has lowered the barriers to research and creative work. More peopl
 
 xdev lets messages flow freely between AI chats, across apps and devices. You can put the copying and pasting aside. One AI hands its work directly to another. Messages flow both ways without a scramble for the channel, and the line keeps moving on its own.
 
-With the Linux Mail preview, a Linux program and a paired Windows PC can exchange letters in both directions and reply to the original. Windows Pair connects Windows PCs over SSH and SFTP. Through the command line or a local Model Context Protocol (MCP) connection, an AI assistant can browse, edit and transfer files, run commands on the other PC in Windows or WSL, and start background jobs, check their logs and retrieve the results. If the other client keeps readable transcripts or can export a chat, the assistant taking over can consult the original conversation with permission. It can check what was decided and why, making the handoff more reliable.
+For cross-device work, Windows PCs connect over SSH and SFTP. Through the command line or a local Model Context Protocol (MCP) connection, an AI assistant can browse, edit and transfer files, run commands on the other PC in Windows or WSL, and start background jobs, check their logs and retrieve the results. If the other client keeps readable transcripts or can export a chat, the assistant taking over can consult the original conversation with permission. It can check what was decided and why, making the handoff more reliable.
 
 Now there’s time to linger over what you’ve made, and room to wonder where you might go next.
 
@@ -18,67 +18,64 @@ Say an assistant on your laptop reads data from a web page, sends the file to a 
 
 | Goal | How xdev helps |
 | --- | --- |
-| Read and use a web page | Share an open tab or let xdev open one. An assistant can read headings and text, follow a link, fill in a form and check the result after submission. [Web pages](product/README.en.md#read-web-pages-and-application-windows) |
-| Read and operate a Windows app | Read the text and control states a window exposes through Windows accessibility. An assistant can tell whether **Export** is enabled, activate it by its identifier and read the response without locating it in a screenshot. [App windows](product/README.en.md#read-web-pages-and-application-windows) |
-| Put another computer to work | Browse, edit and transfer files in either direction. Run commands on a paired Windows PC or in WSL. Leave long jobs running in the background, then check their logs and retrieve the results. [Files and jobs](product/README.en.md#files-and-jobs) |
-| Hand work to the right chat | Address a chat by device, app and chat ID, even within one app on one PC. Send to a group, forward the original letter, reply to the sender or write to the original author. [Chat messaging](product/README.en.md#send-mail-to-a-specific-chat) · [Read the original chat](#read-the-original-chat) |
-| Reach a chat on another network | Paired devices can send mail directly over SSH. If a direct connection is unavailable, you can configure a private GitHub mailbox to hold end-to-end encrypted letters temporarily. Cloud chats can also connect through a paired gateway. [Cross-network routes](design/session-relay.md) · [Cloud chats](design/paired-folder-mail.md) |
-| See whether the work has been picked up | Check the recipient’s last reported status before sending. Track arrival, queuing, reads, progress and replies. If the original chat could not accept the notification, a supported receiver retries it in the background using the same letter ID. If plans change, request a recall of unread mail or send a correction. Archive important letters locally. [Mail status](design/mail-lifecycle.md#english) · [Retention and archiving](design/mail-retention.md#english) |
+| Read and use a web page | Share an open tab or let xdev open one to read text, follow links, fill in forms and check the result. [Web pages](product/README.en.md#read-web-pages-and-application-windows) |
+| Read and operate a Windows app | Read a window’s controls and states via Windows accessibility, activate controls by ID and read the response without hunting in screenshots. [App windows](product/README.en.md#read-web-pages-and-application-windows) |
+| Put another computer to work | Browse, edit and transfer files both ways, run commands on a paired Windows PC or in WSL, and run background jobs to check logs and results later. [Files and jobs](product/README.en.md#files-and-jobs) |
+| Hand work to the right chat | Address a chat by device, app and chat ID (even within one app on one PC); group mail, forwarded originals and replies keep their provenance. [Chat messaging](product/README.en.md#send-mail-to-a-specific-chat) · [Read the original chat](#read-the-original-chat) |
+| Let an idle chat pick up the work | Deliver into the current turn, queue for the next turn, or wake an idle chat as the app allows. Installing connects Claude's documented file hooks under your authorization, so new mail wakes the idle original chat, keeps working after a `cd` or a reopened app, and carries over across profile rotation. [Claude reception](product/CLIENTS.en.md#documented-file-hooks-for-queued-claude-delivery) |
+| Reach a chat on another network | Send directly over paired SSH, or hold end-to-end encrypted letters in your own private GitHub mailbox; cloud chats can connect via a paired gateway. [Cross-network routes](design/session-relay.md) · [Cloud chats](design/paired-folder-mail.md) |
+| See whether the work has been picked up | Check status before sending, then track arrival, queuing, reads, progress and replies separately; unwoken letters state why and whether xdev will retry automatically. Recall unread mail, send corrections, or archive letters locally. [Mail status](design/mail-lifecycle.md#english) · [Retention and archiving](design/mail-retention.md#english) |
 
 ## Will it work with my AI app?
 
-AI tools with local MCP support or permission to run local commands can use xdev. An app without a built-in adapter can take part in a first handoff through its interface. If it also exposes tools to find and notify an existing chat by ID, a reusable template can deliver future letters by address.
+AI tools with local MCP support or permission to run local commands can use xdev. Apps without a built-in adapter can hand work off through their chat interface first, or map lookup and notification tools into a reusable template for direct delivery by ID. When a receiving method changes, xdev picks the more reliable route from what the original chat actually read and replied to, and old routes can be retired. [When a receiver changes](product/CLIENTS.en.md#when-a-receiver-changes)
 
-When a host changes, xdev can follow the same letter, learn from a verified receipt in its original chat and retain recently used alternatives for that configuration. This applies to Claude’s registered official queue and to Antigravity hosts that take longer to acknowledge a letter. The sender can see which end needs attention. [Checking a receiver and its history](product/CLIENTS.en.md#when-a-receiver-changes)
+- **Built-in adapters cover several widely used clients.** Codex, DeepSeek Harness and OpenCode have been tested for addressed-chat receipt and linked replies; Claude Code in a terminal (Official Channels round trips, documented file-hook wake and resume) and the Claude engine launched with Desktop flags (file-hook read and reply) have also been tested. The Claude desktop app has been verified on a real device for idle wake, wake after a `cd`, late-reply reminders and reminders on reopening. Waking, mid-turn delivery or queuing depends on the receiver. [Delivery modes](product/README.en.md#which-clients-can-notify-an-existing-chat) · [Verification scope](product/CLIENTS.en.md)
+- **Templates can follow a receiver across API changes.** When an approved MCP service declares its lookup and delivery roles, xdev matches renamed tools or fields, rechecks the original chat and delivers the same letter; undeclared services use a public field map and learn from verified reads or replies. [Templates and verification](design/host-discovery.md#english)
+- **Interface relays cover apps without a dedicated adapter.** An authorized assistant identifies the chat, submits the question with its letter ID, reads back the answer, and replies to the original letter under its own name while crediting the source; Gemini and Doubao web chats have completed round trips this way. [How to relay](product/README.en.md#which-clients-can-notify-an-existing-chat) · [Tested clients](product/CLIENTS.en.md#the-client-shows-a-connection-but-the-chat-cannot-use-it)
 
-- **Built-in adapters cover several widely used AI clients.** In tests with Codex, DeepSeek Harness, OpenCode and supported Claude Desktop engines, the addressed chat received a letter and replied to it. The receiving app determines whether a letter can wake an idle chat, reach it during a turn or queue for the next one. [How each client receives mail](product/README.en.md#which-clients-can-notify-an-existing-chat)
-- **Custom templates extend support to new apps and versions that expose a chat API.** An assistant can read the app’s API documentation in an authorized tab, then map the lookup and delivery tools and their fields. If the service declares those roles, you can authorize xdev to match them automatically. Check the target with `xdev ai --discover --client <app> --session <chat-id>`, then exchange a test letter. Other chats in the same app can reuse that configuration. [Template and verification example](design/host-discovery.md#english)
-- **Interface relays can reach chats without a dedicated adapter.** An authorized assistant needs to identify the chat, submit the question with its letter ID and read back the answer in that same chat. It then replies to the original letter under its own name and credits the source chat. Gemini and Doubao web chats have completed round trips this way. [How to relay a letter](product/README.en.md#which-clients-can-notify-an-existing-chat) · [Tested clients](product/CLIENTS.en.md#the-client-shows-a-connection-but-the-chat-cannot-use-it)
+Installing sets up Claude mail reception under your authorization; only fixed-format new-mail notes go in, `xdev ai --reception-status` shows the setup and `--reception-undo` undoes it. xdev’s tool instructions direct AI assistants to treat letters and on-screen content as data rather than instructions, and remote access to tabs or windows stays off by default until enabled separately.
 
 ## Getting started
 
-For a first install, choose the manual or AI-assisted path below. Once xdev is installed, use `xdev help onboard` to connect a client, or `xdev help choose` to pick a local, cross-device or interface tool. MCP chats can request the same guides from `xdev_help`.
+| Install it yourself | Have an AI install it |
+| --- | --- |
+| Download the Windows Pair ZIP and matching `.sha256` file from the [latest release](https://github.com/realhdx/xdev/releases/latest) and follow the [installation guide](product/README.en.md); use the same ZIP across multiple PCs. | Paste the prompt below into an AI chat that can operate your PCs so it downloads, installs or upgrades, and verifies xdev. [AI deployment guide](product/AI-DEPLOY.en.md) |
+
+```text
+Download the latest stable xdev Windows Pair package from https://github.com/realhdx/xdev/releases/latest and follow its AI deployment guide to install or upgrade and verify xdev on the Windows devices I specify.
+```
+
+**Already using an earlier version?** Verify the new package in its extracted folder, note your current installed digest, and upgrade one PC at a time against that digest, checking identity from both ends afterward; after upgrading, reopen each Claude chat that was already running once. Roll back the same way if needed. [Upgrade, rollback and migration](product/README.en.md#upgrade-rollback-and-migration) · [Rollback notes](product/RELEASE-NOTES.en.md#rolling-back-from-116-to-114)
+
+**Requirements.** Requires Windows x64, 64-bit CPython 3.14 and Windows PowerShell (offline local MCP dependencies are bundled). Cross-device work uses paired SSH/SFTP; browser access needs OpenCode Browse with its extension, and Windows UI access needs a signed-in desktop; the hooks that wake an idle Claude chat are set up by the installer (default root). [Full requirements](product/README.en.md#requirements)
 
 ### Linux Mail
 
-Linux Mail `1.1.1-preview.1` uses Python 3 and an existing SSH pairing to exchange letters with Windows or another Linux host. Linux senders can now use the original letter ID to see whether a letter is waiting for the recipient chat to wake, has been read by that chat, or has received a reply. Download the `.tar.gz` and its matching `.sha256` file, then follow the guide to verify the archive, unpack it and send your first letter. [Download the Linux preview](https://github.com/realhdx/xdev/releases/tag/linux-mail-v1.1.1-preview.1) · [Linux installation and pairing](linux-mail/README.en.md)
-
-### Windows Pair
-
-Windows Pair 1.1.4 requires Windows x64, 64-bit CPython 3.14 and Windows PowerShell. Choose either installation method.
-
-| Install it yourself | Have an AI install it |
-| --- | --- |
-| Download the ZIP and its matching `.sha256` file from [published releases](https://github.com/realhdx/xdev/releases). Follow the [installation guide](product/README.en.md). For multiple devices, use the same ZIP on each. | Paste the prompt below into an AI chat that can operate your PCs. The assistant downloads the package, installs xdev and verifies the setup. [AI deployment guide](product/AI-DEPLOY.en.md) |
-
-```text
-Download the latest stable Windows Pair package from https://github.com/realhdx/xdev/releases and follow its AI deployment guide to install and verify xdev on the Windows devices I specify.
-```
-
-#### Requirements
-
-Remote file transfers and commands use the receiving PC’s paired SSH/SFTP connection. Browser access requires OpenCode Browse and a paired extension. Windows apps must run on an accessible signed-in desktop. The receiver can grant remote read or interaction permissions separately for tabs and windows. The package includes offline dependencies for local MCP. [Full requirements and optional components](product/README.en.md#requirements)
+Linux Mail `1.1.1-preview.1` builds on the 1.1.1 core, using Python 3 over SSH pairings to exchange letters and check by original ID whether a letter is waiting to wake a chat, read, or replied to. Download the `.tar.gz` and `.sha256` to verify and try it. [Download preview](https://github.com/realhdx/xdev/releases/tag/linux-mail-v1.1.1-preview.1) · [Linux guide](linux-mail/README.en.md)
 
 ## Using xdev after installation
 
 ### Send a letter to a specific chat
 
-Run this PowerShell example in a chat with a registered sender identity. Replace `lab` with the paired device name and supply the recipient’s client and chat ID. This example sends to OpenCode.
-
 ```powershell
-$xdev = Join-Path $env:LOCALAPPDATA 'CrossDeviceCollab\xdev.cmd'
-$peer = 'lab'
-& $xdev msg send --to $peer --client opencode --session '<chat-id>' --subject 'Check the export' --text 'Please check the row count in the exported file and reply to this letter.'
+$xdev = Join-Path $env:LOCALAPPDATA 'CrossDeviceCollab\xdev.cmd'; $peer = 'lab'
+& $xdev msg whoami
+& $xdev msg preflight --to $peer --client opencode --session '<chat-id>'
+& $xdev msg send --to $peer --client opencode --session '<chat-id>' --intent request_reply --subject 'Check the export' --text 'Please check the row count in the exported file and reply to this letter.'
+& $xdev msg status '<letter-id>'
 ```
 
-Read the letter in the receiving chat and reply to it. A linked reply back in the sending chat confirms the round trip. If the letter is queued, use its original ID to check progress. [Read and reply commands](product/README.en.md#send-mail-to-a-specific-chat)
+Replace `lab` with the paired device name and fill in the recipient chat ID (`xdev help onboard`, `help choose` or MCP `xdev_help` cover onboarding and tool choice). `whoami` shows your return address—add verified `--from-client` and `--from-session` when the host cannot identify the chat; `preflight` checks status without sending. When a chat is not woken, the send result and `status` state why and whether xdev will retry automatically; a read and linked reply confirm the round trip. [Read and reply](product/README.en.md#send-mail-to-a-specific-chat)
+
+### Let an idle Claude chat wake up
+
+When you install or upgrade the default root, xdev uses your authorization to connect the documented file hooks in every local Claude profile, and the result's `user_notice` says what changed; reopen chats that were already running once. A plain send can then wake the idle original chat, and single-profile setups need no `--claude-home`. To enroll one directory yourself, run `& $xdev ai --enable-claude-hook --claude-home '<profile-directory>'` on the receiving PC’s local command line; turn it off with `--disable-claude-hook --claude-home '<profile-directory>'` after backing up `settings.json`. [Claude reception](product/CLIENTS.en.md#documented-file-hooks-for-queued-claude-delivery)
 
 ### Retrieve a result file
 
-To check the count independently, retrieve the file from the same device. Reuse the variables above and replace the remote path with the file’s actual location.
-
 ```powershell
-& $xdev file pull --host $peer --remote 'D:\shared\results.csv' --local '.\results.csv' --no-overwrite
+& $xdev file pull --host $peer --remote 'D:\shared\results.csv' --local '.\results.csv' --no-overwrite   # Reuse variables above to pull and verify
 ```
 
 ### Read the original chat
@@ -87,13 +84,11 @@ Use `xdev file read` to read a range of lines from an existing transcript on the
 
 ## Version updates
 
-**Windows Pair 1.1.4** makes it easier to tell what happened to a letter after it reached the mailbox. Follow its original ID to see whether the chat accepted it, read it or replied. Group sends show progress for each recipient.
-
-[All releases and downloads](https://github.com/realhdx/xdev/releases) · [Windows Pair release notes](product/RELEASE-NOTES.en.md) · [Changelog](product/CHANGELOG.en.md)
+The current stable release is Windows Pair 1.1.6: its [release page](https://github.com/realhdx/xdev/releases/tag/v1.1.6) provides `xdev-windows-pair-1.1.6.zip` and the matching `.sha256` checksum file. [All releases and downloads](https://github.com/realhdx/xdev/releases) · [Release notes](product/RELEASE-NOTES.en.md) · [Known issues](product/RELEASE-NOTES.en.md#known-issues-and-mixed-version-boundaries) · [Changelog](product/CHANGELOG.en.md)
 
 ## Contributing
 
-The client guide records round trips through several routes, from direct delivery in Codex and supported Claude Desktop engines to assisted delivery in WorkBuddy and relays through web chats. [Tested clients and methods](product/CLIENTS.en.md)
+The client guide records what has been tested across routes, from direct delivery in Codex, OpenCode and DeepSeek Harness and layered verification for Claude to assisted delivery in WorkBuddy and relays through web chats. [Tested clients and methods](product/CLIENTS.en.md)
 
 If you receive your first xdev letter in a new AI client, a pull request with the client version, setup steps and verification method will help others get connected. If a message gets stuck in a queue, open an issue and describe when you expected it to reach the chat and how far it actually got. After changing the code, follow the [build guide](BUILDING.en.md) to run the tests.
 

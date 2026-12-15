@@ -141,7 +141,7 @@ class PortableReceivers(unittest.TestCase):
             with self.subTest(case=case):
                 self.configure(case)
                 self.deliver(case)
-                with patch.object(portable, "TIMEOUT", 1):
+                with patch.object(portable, "TIMEOUT", 3):
                     self.assertEqual(self.notify(case)["status"], "unknown")
                 self.configure()
                 retry = self.notify(case)

@@ -86,11 +86,12 @@ def _result(receipt, admission, already=False):
 def receiver_ready(root, session):
     base = Path(root) / "state" / "workbuddy-sessions" / session
     try:
+        if any(p.is_symlink() or p.is_junction() for p in (base, *base.parents)):
+            return False
         bridge = _read(base / "bridge.json")
         age = time.time() - bridge.get("observed_at_ms", 0) / 1000
         return (bridge.get("schema") == SCHEMA and bridge.get("session_id") == session
-                and bridge.get("state") == "loaded" and -5 <= age <= FRESH_SECONDS
-                and not base.is_symlink() and not base.parent.is_symlink())
+                and bridge.get("state") == "loaded" and -5 <= age <= FRESH_SECONDS)
     except (OSError, ValueError, TypeError):
         return False
 

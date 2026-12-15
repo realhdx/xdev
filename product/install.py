@@ -1,11 +1,15 @@
 """Install or service an unpacked xdev Windows product kit."""
 
 import argparse
+from contextlib import closing
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import sqlite3
+import stat
+import subprocess
 import sys
 from types import ModuleType
 import zipfile
@@ -15,6 +19,17 @@ sys.dont_write_bytecode = True
 ROLES = ("laptop", "desktop")
 WHEELS = "assets/optional-deps.zip"
 ADDRESS_FIELDS = {"device", "primary_name", "legacy_clients", "machine_name", "aliases", "peers", "identity_key"}
+RECEPTION_MODULE = "src/runtime/reception_consent.py"
+RECEPTION_SCHEMA = "xdev.reception.v1"
+RECEPTION_TIMEOUT = 600
+RECEPTION_SKIPPED = {
+    "rehearsal_root": {"zh": "这是隔离演练目录，xdev 没有为本机任何 AI 应用配置收信。",
+                       "en": "This is an isolated rehearsal root; xdev set up no local AI client for reception."},
+    "nonstandard_root": {"zh": ("这是非标准安装目录，xdev 没有为本机 AI 应用配置收信（标准安装目录才会自动配置；"
+                                "确需在此目录接收时加 --reception-setup）。"),
+                         "en": ("This is a non-standard root; xdev set up no local AI client for reception (only the "
+                                "standard root does so by default; add --reception-setup to do it for this root).")},
+}
 
 
 def physical(path):
@@ -316,6 +331,101 @@ def status(deploy, root, catalog_path, names):
             "entrypoint": str(root / "xdev.cmd")}
 
 
+def _upgrade_wake_ledger_wal(root):
+    """Best-effort switch of an existing ordinary wake-recovery.sqlite3 to WAL during install/upgrade."""
+    try:
+        ledger = physical(root / "state" / "wake-recovery.sqlite3")
+    except ValueError:
+        return
+    if not ledger.exists():
+        return
+    for candidate in (ledger, *(ledger.with_name(ledger.name + s) for s in ("-journal", "-wal", "-shm"))):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
+            return
+    try:
+        with closing(sqlite3.connect(ledger.resolve().as_uri() + "?mode=rw", uri=True, timeout=1.5)) as db:
+            db.execute("PRAGMA busy_timeout = 1500")
+            row = db.execute("PRAGMA journal_mode").fetchone()
+            if row and str(row[0]).lower() != "wal":
+                db.execute("PRAGMA journal_mode = WAL").fetchone()
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+
+
+def reception_capable(root, release):
+    """The installed release's own folder when it carries the reception setup (P3), else None (1.1.5 and earlier)."""
+    if not release:
+        return None
+    folder = physical(root / "releases" / release)
+    try:
+        info = (folder / RECEPTION_MODULE).lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+        return None
+    return folder
+
+
+def reception(root, release, action, *extra):
+    """Run one reception step with that installed release's own code, in a child process (P3).
+
+    None when the release has no reception setup (1.1.5 and earlier). The step never fails the installation."""
+    folder = reception_capable(root, release)
+    if folder is None:
+        return None
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); from src.runtime import reception_consent as r; "
+            "raise SystemExit(r.main(sys.argv[2:]))")
+    try:
+        done = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", code, str(folder), action,
+                               "--root", str(root), *extra], capture_output=True, stdin=subprocess.DEVNULL,
+                              timeout=RECEPTION_TIMEOUT, cwd=str(root), env={**os.environ, "XDEV_HOME": str(root)})
+        lines = done.stdout.decode("utf-8", "replace").strip().splitlines()
+        data = json.loads(lines[-1]) if lines else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        data = None
+    if not isinstance(data, dict) or data.pop("schema", None) != RECEPTION_SCHEMA:
+        return {"state": "error", "reason": "reception_step_unverified",
+                "user_notice": {"zh": "本次没能确认 AI 应用的收信配置结果；可稍后用 xdev ai --reception-status 查看。",
+                                "en": "The client reception setup could not be confirmed this time; check it later "
+                                      "with xdev ai --reception-status."}}
+    return data
+
+
+def reception_after(root, current, selected, options, *, standard, rehearsal):
+    """Install / upgrade: record the consent and run every registered enroller unless the user opted out.
+    Rollback: restore the ledger with the release being left, then let the target set up again if consented."""
+    if options.command == "rollback":
+        undone = reception(root, current, "restore", "--reason", "rollback") if current != selected else None
+        again = reception(root, selected, "setup", "--by", "rollback", "--if-granted")
+        if undone is None and again is None:
+            return None
+        parts = [view["user_notice"] for view in (undone, again) if view and view.get("user_notice")
+                 and not (view is again and view.get("action") == "not_run")]
+        for view in (undone, again):
+            if view:
+                view.pop("user_notice", None)
+        return {"restored": undone, "setup": again,
+                "user_notice": {lang: " ".join(part[lang] for part in parts) for lang in ("zh", "en")} if parts else None}
+    choice = getattr(options, "reception_setup", None)
+    if reception_capable(root, selected) is None:
+        return None
+    if rehearsal or (not standard and choice is None):
+        reason = "rehearsal_root" if rehearsal else "nonstandard_root"
+        return {"state": "skipped", "reason": reason, "user_notice": RECEPTION_SKIPPED[reason]}
+    extra = ["--by", "upgrade" if current else "install"]
+    if choice is True:
+        extra.append("--grant")
+    elif choice is False:
+        extra.append("--decline")
+    return reception(root, selected, "setup", *extra)
+
+
 def service(kit, options):
     if os.name != "nt" or sys.version_info[:2] != (3, 14):
         raise RuntimeError("Use Windows Python 3.14 to run this product kit")
@@ -324,6 +434,10 @@ def service(kit, options):
     names = device_helpers(kit, metadata)
     deploy = load_at(kit / "deploy" / "deploy.py")
     root = physical(options.root or deploy.install_root())
+    rehearsal = getattr(options, "rehearsal", False)
+    if rehearsal:
+        if options.root is None or root == physical(deploy.install_root()) or not names.nondefault_windows_root(root):
+            raise ValueError("--rehearsal requires an explicit non-default --root")
     with_dsh = getattr(options, "with_dsh", False)
     if with_dsh and (root != physical(deploy.install_root()) or getattr(options, "cli_only", False)):
         raise ValueError("The DSH client requires the standard installation root and MCP dependencies")
@@ -333,7 +447,11 @@ def service(kit, options):
     catalog_path = catalog_dir / "releases.json"
     current = runtime_status(deploy, root, verify=False)["active"]
     if options.command == "status":
-        return status(deploy, root, catalog_path, names)
+        result = status(deploy, root, catalog_path, names)
+        view = reception(root, result["active"], "status") if result.get("active") else None
+        if view:
+            result["reception"] = view
+        return result
 
     expected = getattr(options, "expect_current", None)
     if expected is not None and current != (None if expected == "none" else deploy.release_id(expected)):
@@ -379,6 +497,13 @@ def service(kit, options):
         if not selected:
             raise ValueError("No previous release recorded")
         binding_files = transition(root, current, selected, names, deploy, None if rollback else options)
+        if rehearsal:
+            marker = physical(catalog_dir / "wake-rehearsal.json")
+            declared = deploy.canonical_json({"schema": 1, "root": os.path.normcase(str(root.resolve()))})
+            before = read_bytes(marker)
+            if before is not None and before != declared:
+                raise ValueError("Existing rehearsal marker belongs to a different installation")
+            binding_files = [*binding_files, (marker, before, declared)]
         client_files, client_receipt = [], None
         if root == physical(deploy.install_root()) and (with_dsh or (current and not getattr(options, "cli_only", False))):
             sys.path.insert(0, str(kit / "deploy"))
@@ -405,6 +530,8 @@ def service(kit, options):
                 else:
                     update_file(deploy, path, before, after)
             raise
+        if not rollback:
+            _upgrade_wake_ledger_wal(root)
         result = status(deploy, root, catalog_path, names)
         if installed_mcp:
             result["mcp_dependencies"] = {"state": "verified", "reused": installed_mcp["reused"],
@@ -412,6 +539,14 @@ def service(kit, options):
                                           "preserved_external_directories": installed_mcp["preserved_external_directories"]}
         if client_receipt:
             result["dsh"] = client_receipt
+        # P3: install-level reception consent (23b #205-#208); the user_notice is relayed to the user (AI-DEPLOY).
+        setup = reception_after(root, current, selected, options, standard=root == physical(deploy.install_root()),
+                                rehearsal=rehearsal)
+        if setup:
+            notice = setup.pop("user_notice", None)
+            result["reception"] = setup
+            if notice:
+                result["user_notice"] = notice
         return result
 
 
@@ -421,6 +556,8 @@ def parser():
     commands = interface.add_subparsers(dest="command", required=True)
     for name in ("install", "upgrade"):
         action = commands.add_parser(name)
+        action.add_argument("--rehearsal", action="store_true",
+                            help="Mark this explicit --root for automatic cleanup of its temporary wake task")
         action.add_argument("--name", help="Choose this device's address; the default is its Windows computer name")
         action.add_argument("--with-dsh", action="store_true", help="Enable two-way original-chat mail in the installed DeepSeek Harness profile")
         action.add_argument("--alias", action="append", default=[], help="Additional address for this device (repeatable)")
@@ -433,6 +570,9 @@ def parser():
         action.add_argument("--keep-legacy-clients", action=argparse.BooleanOptionalAction, default=None,
                             help="Preserve live role-only clients while using canonical names in new tools")
         action.add_argument("--cli-only", action="store_true", help="Skip the offline MCP dependency installation")
+        action.add_argument("--reception-setup", action=argparse.BooleanOptionalAction, default=None,
+                            help="Let xdev set up local AI clients to receive xdev notes (default on the standard "
+                                 "root; --no-reception-setup opts out and restores what it set up before)")
         action.add_argument("--expect-current", metavar="SHA256|none")
     commands.add_parser("status")
     rollback = commands.add_parser("rollback")

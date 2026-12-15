@@ -20,7 +20,7 @@ spec.loader.exec_module(mail)
 class MailTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.cleanup_tmp)
         self.base = Path(self.tmp.name)
         self.state = self.base / "state"
         self.share = self.base / "share"
@@ -266,11 +266,93 @@ class MailTest(unittest.TestCase):
             self.assertNotIn("text",marker)
         self.assertEqual(mail.pending(self.state)["pending"],[])
 
+    def test_oversized_inbound_letter_leaves_marker_instead_of_silent_skip(self):
+        from src.runtime import messages, mail_lifecycle
+
+        (self.root / "config.json").write_text(json.dumps({"device":"LAP","peers":{"WIN":{}}}))
+        sender = {"device":"WIN","client":"writer","session":"peer-s"}
+        target = {"device":"LAP","client":"paired-folder","session":"dot-root"}
+        self.state, self.share = self.base / "large-state", self.base / "large-share"
+        mail.init(self.state,self.share,self.root,"dot-root","WIN","writer","peer-s",self.call)
+        # 10,923 CJK characters are 32,769 UTF-8 bytes, one over the cap; "edge" sits exactly on it.
+        texts = {"large": "长" * (mail.MAX_BYTES // 3 + 1), "edge": "a" * mail.MAX_BYTES}
+        for seq, (mid, text) in enumerate(texts.items(), 1):
+            messages._deliver(self.root,{"id":mid,"from":"WIN","to":"LAP","envelope_version":2,"sender_endpoint":sender,
+                                         "recipient_identity":target,"subject":"Topic","text":text})
+            self.inbox.append({**self.source(mid,seq),"sender_endpoint":sender,"recipient_identity":target,"text":text})
+        counts = self.step()
+        self.assertEqual((counts["exported"],counts["too_large"],counts["rejected"]), (1,1,0))
+        self.assertEqual(json.loads((self.share / "in/edge.json").read_text(encoding="utf8"))["text"], texts["edge"])
+        self.assertEqual(mail.read_request(self.share / "in/large.json"),
+                         {"id":"large","status":"too_large_for_folder","text_bytes":32769,"max_bytes":32768,
+                          "read_with":"xdev msg read large --as-client paired-folder --as-session dot-root"})
+        # The host is still woken for it, and the cursor has moved past both letters.
+        self.assertEqual(mail.pending(self.state)["pending"], ["large","edge"])
+        self.assertEqual(self.step()["too_large"], 0)
+        q = mail_lifecycle.apply(self.root,{"id":"large","op":"recall","actor":sender},
+                                 authenticated_peer="WIN", expected_target=target)
+        self.assertEqual(q["status"], "recalled")
+        self.step()
+        self.assertEqual(mail.read_request(self.share / "in/large.json")["status"], "recalled")
+        self.assertEqual(mail.pending(self.state)["pending"], ["edge"])
+
+    def test_acknowledging_an_oversized_marker_never_records_a_read(self):
+        from src.runtime import messages
+
+        (self.root / "config.json").write_text(json.dumps({"device":"LAP","peers":{"WIN":{}}}))
+        sender = {"device":"WIN","client":"writer","session":"peer-s"}
+        target = {"device":"LAP","client":"paired-folder","session":"dot-root"}
+        self.state, self.share = self.base / "ack-state", self.base / "ack-share"
+        mail.init(self.state,self.share,self.root,"dot-root","WIN","writer","peer-s",self.call)
+        # "wide" is 10,923 CJK characters: under the cap in characters, one byte over it in UTF-8 (the marker's rule).
+        texts = {"large": "a" * (mail.MAX_BYTES + 1), "wide": "长" * (mail.MAX_BYTES // 3 + 1), "edge": "a" * mail.MAX_BYTES}
+        for seq, (mid, text) in enumerate(texts.items(), 1):
+            messages._deliver(self.root,{"id":mid,"from":"WIN","to":"LAP","envelope_version":2,"sender_endpoint":sender,
+                                         "recipient_identity":target,"subject":"Topic","text":text})
+            self.inbox.append({**self.source(mid,seq),"sender_endpoint":sender,"recipient_identity":target,"text":text})
+        self.step()
+        for mid in ("large", "wide"):
+            self.assertEqual(mail.read_request(self.share / "in" / (mid + ".json"))["status"], "too_large_for_folder")
+        self.request("read", "ack-large", message_id="large")
+        self.request("read", "ack-wide", message_id="wide")
+        self.request("read", "ack-edge", message_id="edge")
+        self.step()
+        for mid in ("large", "wide"):
+            self.assertEqual(self.result("ack-" + mid),
+                             {"op_id":"ack-"+mid,"status":"rejected","reason":"too_large_for_folder","message_id":mid})
+        self.assertEqual(self.result("ack-edge")["status"], "read")
+        # Acknowledging the same marker again under a new operation ID changes nothing either.
+        self.request("read", "ack-large-again", message_id="large")
+        self.step()
+        self.assertEqual(self.result("ack-large-again")["reason"], "too_large_for_folder")
+        self.assertEqual([a[1] for a in self.calls if a[0] == "read"], ["edge"])
+        with closing(sqlite3.connect(self.state / "mail.sqlite")) as db:
+            for mid in ("large", "wide"):
+                self.assertEqual(db.execute("SELECT receipt FROM letters WHERE id=?", (mid,)).fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT id FROM ops WHERE id LIKE 'ack-%' ORDER BY id").fetchall(), [("ack-edge",)])
+        self.assertEqual(mail.pending(self.state)["pending"], ["large", "wide"])
+
+    def test_rejected_request_names_only_static_gateway_reasons(self):
+        self.request("out", "blank", subject=" ", text="y")
+        self.request("out", "extra", subject="x", text="y", to="arbitrary")
+        self.request("out", "badref", subject="x", text="y", reply_to="../../other")
+        self.request("control", "badttl", action="availability", state="busy", ttl=0)
+        # A lone surrogate fails inside the codec, whose message is not a gateway code.
+        (self.share / "out" / "codec.json").write_text(
+            json.dumps({"op_id": "codec", "subject": "x", "text": "\ud800"}), encoding="utf8")
+        self.step()
+        for op, reason in (("blank", "invalid_subject"), ("extra", "invalid_fields"), ("badref", "invalid_identifier"),
+                           ("badttl", "invalid_ttl"), ("codec", "invalid_request")):
+            self.assertEqual((self.result(op)["status"], self.result(op)["reason"]), ("rejected", reason))
+        self.assertFalse(self.sent)
+
     def isolated_install(self):
         root = self.base / "real-cli"
         root.mkdir()
         if os.name == "nt":
             self.addCleanup(self.remove_fixture_wake_task, root)
+        # Runs first (LIFO): the real CLI starts this fixture's own wake worker, which outlives the test.
+        self.addCleanup(self.stop_fixture_worker, root)
         repo = Path(__file__).resolve().parents[1]
         (root / "launch.py").write_text(
             "import os,runpy,sys\nfrom pathlib import Path\n"
@@ -283,6 +365,52 @@ class MailTest(unittest.TestCase):
         state, share = self.base / "isolated-state", self.base / "isolated-share"
         mail.init(state, share, root, "room", "localbox", "fixture", "peer-s")
         return root, state, share
+
+    def cleanup_tmp(self):
+        # Bounded retry for a handle Windows itself may still hold for a moment (indexer, scanner, a just-exited
+        # worker). The live writer that caused WinError 145 is stopped by stop_fixture_worker before this runs.
+        import time
+
+        for attempt in range(4):
+            try:
+                self.tmp.cleanup()
+                return
+            except OSError as err:
+                if attempt == 3 or getattr(err, "winerror", None) not in (5, 32, 145):
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+
+    def stop_fixture_worker(self, root):
+        """Revoke this fixture's wake-worker lease and wait until the worker that held it has exited.
+
+        Root cause of WinError 145 at TemporaryDirectory cleanup (fin4, rounds 3 and 5, 12-15): the real CLI starts a
+        wake worker process for root (pending wakes keep it polling for up to 24 h). It renews its lease every
+        POLL_SECONDS, and a renewal during rmtree re-created state/wake-recovery.sqlite3 (+ -wal/-shm), so the final
+        rmdir(state) found the directory not empty. Only this fixture's own ledger and worker are touched.
+        """
+        import time
+        from src.runtime import wake_worker
+
+        wake_worker.wait_async_launches()
+        ledger = wake_worker._ledger_path(root)
+        holders = {}
+        if ledger.is_file():
+            with closing(sqlite3.connect(ledger.resolve().as_uri() + "?mode=rw", uri=True, timeout=10)) as db, db:
+                names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "worker_lease" in names:
+                    holders.update((pid, None) for (pid,) in db.execute("SELECT pid FROM worker_lease WHERE pid>0"))
+                    # The worker's next renewal finds no lease and it exits without another write.
+                    db.execute("DELETE FROM worker_lease")
+                if "worker_process" in names:
+                    holders.update(db.execute("SELECT pid, birth FROM worker_process WHERE pid>0").fetchall())
+        deadline = time.monotonic() + wake_worker.POLL_SECONDS + 15
+        for pid, birth in holders.items():
+            while time.monotonic() < deadline:
+                now_birth = wake_worker._process_birth(pid)
+                if not now_birth or (birth and now_birth != birth):
+                    break  # exited (or the PID now names another process)
+                time.sleep(0.2)
+        self.assertLess(time.monotonic(), deadline, f"fixture wake worker still running: {holders}")
 
     def remove_fixture_wake_task(self, root):
         from src.runtime import jobs, wake_worker

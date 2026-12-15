@@ -223,8 +223,29 @@ class ProductPackageTests(unittest.TestCase):
         previous = verify.runtime_filenames("1.1.4-review.3")
         for version in ("1.1.4-review.1", "1.1.4-review.2", "1.1.4-review.3+private-build"):
             self.assertEqual(verify.runtime_filenames(version), previous)
-        for version in ("1.1.4-review.4", "1.1.4", "1.1.5"):
-            self.assertEqual(verify.runtime_filenames(version), previous | {"src/adapters/recipe_history.py"})
+        late_114 = previous | {"src/adapters/recipe_history.py"}
+        for version in ("1.1.4-review.4", "1.1.4"):
+            self.assertEqual(verify.runtime_filenames(version), late_114)
+        current_115 = late_114 | {"src/adapters/recipe_recovery.py", "src/runtime/diagnostics.py"}
+        for version in ("1.1.5-review.1", "1.1.5-review.1.1", "1.1.5-review.1.1+archive"):
+            self.assertEqual(verify.runtime_filenames(version), current_115)
+        review_2 = current_115 | {
+            "src/adapters/claude_profile.py", "src/adapters/catalog_evidence.py", "src/cli/passive_check.py"
+        }
+        for version in ("1.1.5-review.2", "1.1.5-review.2.1"):
+            self.assertEqual(verify.runtime_filenames(version), review_2)
+        for version in ("1.1.5-review.3", "1.1.5-review.9", "1.1.5", "1.1.5+archive"):
+            self.assertEqual(verify.runtime_filenames(version), review_2 | {"src/adapters/claude_file_hook.py"})
+        wake_patch = review_2 | {"src/adapters/claude_file_hook.py", "src/adapters/claude_hook_state.py",
+                                 "src/adapters/claude_wake_waiter.py", "src/adapters/claude_engine_versions.py",
+                                 "src/adapters/claude_inbound_policy.py", "src/adapters/claude_pipe_route.py",
+                                 "src/runtime/reception_consent.py", "src/adapters/claude_reception.py",
+                                 # P4
+                                 "src/adapters/claude_send_modes.py", "src/adapters/claude_hook_diag.py",
+                                 "src/adapters/claude_slots.py", "src/runtime/late_reply.py",
+                                 "src/runtime/wake_source.py"}
+        for version in ("1.1.5-review.10", "1.1.5-p1.1", "1.1.6"):
+            self.assertEqual(verify.runtime_filenames(version), wake_patch)
 
     def test_host_arrival_protocol_enters_preview_eleven(self):
         added = verify.runtime_filenames("1.1.0-preview.11") - verify.runtime_filenames("1.1.0-preview.10")
@@ -400,6 +421,37 @@ class ProductPackageTests(unittest.TestCase):
         manifest.write_text('{"schema":1,' + old[1:], encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
             verify.verify_directory(extracted)
+
+
+class ManualVersionTests(unittest.TestCase):
+    """review.11 (I5): the manuals a new user follows name this release's archive, prompt and --version output.
+
+    A version bump of src/product.json and product/release.json must bump these strings too (review.10 shipped
+    manuals that still said review.4, so the unpack command pointed at the wrong file)."""
+
+    def test_manuals_name_this_release(self):
+        release = json.loads((builder.SOURCE / "product/release.json").read_text(encoding="utf-8"))
+        product = json.loads((builder.SOURCE / "src/product.json").read_text(encoding="utf-8"))
+        version, series = release["version"], release["series"]
+        self.assertEqual((product["version"], product["series"]), (version, series))
+        archive = f"xdev-{series}-{version}.zip"
+        shown = f"{product['product']} {version} ({series})"
+        for name in ("README.md", "README.en.md", "AI-DEPLOY.md", "AI-DEPLOY.en.md", "RELEASE-NOTES.md",
+                     "RELEASE-NOTES.en.md"):
+            text = (builder.SOURCE / "product" / name).read_text(encoding="utf-8")
+            self.assertIn(f"Windows Pair {version}", text.splitlines()[0] if name.startswith("RELEASE") else text, name)
+            if name.startswith("RELEASE"):
+                text = text.splitlines()[0]  # The body also documents older releases.
+            current = set(re.findall(
+                r"(?:Windows Pair |`windows-pair` |/releases/tag/v|xdev )"
+                r"(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]*[0-9A-Za-z])?)", text))
+            current.update(re.findall(r"\d+\.\d+\.\d+-review\.\d+(?:\.\d+)*", text))
+            self.assertEqual(current, {version}, name)
+            for found in re.findall(r"xdev-windows-pair-[0-9][^\s'`)]*?\.zip", text):
+                self.assertEqual(found, archive, name)
+            if name.startswith("README"):
+                self.assertIn(archive, text, name)
+                self.assertIn(f"`{shown}`", text, name)
 
 
 if __name__ == "__main__":

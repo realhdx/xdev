@@ -9,10 +9,19 @@ from pathlib import Path
 import re
 
 from src.runtime import cli_result, transport
+from src.runtime.diagnostics import LocalArgument, LocalArgumentError, PublicValueError, error_view
 
 
-class CLIArgumentError(ValueError):
-    pass
+class CLIArgumentError(PublicValueError):
+    public_code = "CLI_ARGUMENT_ERROR"
+
+
+# These MCP examples use constants only. Never copy a rejected token, path or chat from the caller.
+_MAIL_TOOL_EXAMPLES = {
+    "send": "xdev_help(group='msg', operation='send')",
+    "forward": "xdev_help(group='msg', operation='forward')",
+    "reply": "xdev_msg(action='reply', arguments=['ORIGINAL_ID', '--text', 'REPLY'])",
+}
 
 
 def mailbox_argv(action, arguments):
@@ -35,12 +44,12 @@ class QuietArgumentParser(argparse.ArgumentParser):
     """Argparse's normal validation with no writes to the MCP protocol streams."""
 
     def error(self, message):
-        raise CLIArgumentError(message)
+        raise CLIArgumentError("Invalid arguments. Check the selected operation's help.")
 
     def exit(self, status=0, message=None):
         if status == 0:
             raise CLIHelpRequested(self.format_help())
-        raise CLIArgumentError(message or "Invalid CLI arguments")
+        raise CLIArgumentError("Invalid CLI arguments")
 
     def print_help(self, file=None):
         # argparse's help action calls this and then exit(). exit carries help.
@@ -102,8 +111,6 @@ class MailToolArgumentParser(QuietArgumentParser):
 
 def runtime_metadata():
     source = Path(__file__).resolve().parents[2]
-    from src.cli import main as dispatcher
-    dispatcher_source = str(Path(dispatcher.__file__).resolve())
     pinned = source.name if source.parent.name == "releases" and re.fullmatch(r"[0-9a-f]{64}", source.name) else None
     active = None
     try:
@@ -114,9 +121,21 @@ def runtime_metadata():
             active = raw
     except (OSError, UnicodeError, ValueError, RuntimeError):
         pass
-    return {"dispatch": "in_process", "source_root": str(source), "dispatcher_source": dispatcher_source, "pinned_release": pinned,
-            "active_release": active, "reload_required": active is not None and active != pinned,
+    return {"dispatch": "in_process", "pinned_release": pinned,
+            "active_release": active, "reload_required": pinned is not None and active is not None and active != pinned,
             "version_policy": "loaded_modules_remain_pinned; reconnect_MCP_after_release_change"}
+
+
+def with_runtime(result, metadata):
+    reload_required = metadata.get("reload_required") is True
+    public = {**result, "reload_required": reload_required, "_mcp_runtime": metadata}
+    if reload_required and result.get("error_code") == "CLI_ARGUMENT_ERROR":
+        public["reload_hint"] = (
+            "Reconnect xdev in the client's MCP server settings (or reload its xdev adapter), then call "
+            "xdev_who to verify the loaded release. If a letter may already have been sent, check it in "
+            "the sending chat with xdev_msg(action='status', arguments=['<original-letter-id>']) before retrying."
+        )
+    return public
 
 
 def _parser(group=None, *, local_mail_input=False, parser_class=QuietArgumentParser):
@@ -221,14 +240,17 @@ def help_text(group="file", operation="", *, local_mail_input=False):
 def invoke(argv, root=None):
     """Return one structured CLI result, leaving stdin/stdout/stderr untouched."""
     from src.runtime.device_names import UnknownDeviceError
-    metadata = runtime_metadata()
+    metadata = {}
     writing_mail = False
     try:
+        metadata = runtime_metadata()
         if not isinstance(argv, (list, tuple)) or not all(isinstance(x, str) for x in argv):
             raise CLIArgumentError("CLI arguments must be a list of strings")
         argv = list(argv)
         if argv and argv[0] == "recipe" and (len(argv) < 2 or argv[1] not in {"list", "scopes"}):
             raise CLIArgumentError("MCP can inspect recipe list and scopes. Changes require the local CLI")
+        if argv and argv[0] == "ai" and any(a.startswith(("--enable-claude-hook", "--disable-claude-hook", "--reception-undo")) for a in argv[1:]):
+            raise CLIArgumentError("Claude profile hook setup requires the local CLI")
         if not argv or argv[0] not in {"who", "exec", "job", "msg", "ai", "file", "surface", "recipe"}:
             raise CLIArgumentError("Unsupported MCP dispatcher operation")
         selected_root = Path(root) if root is not None else transport.home()
@@ -246,16 +268,26 @@ def invoke(argv, root=None):
                 writing_mail = len(argv) >= 2 and argv[0] == "msg" and argv[1] in {"send", "forward", "reply"}
                 parser = _parser(parser_class=MailToolArgumentParser if writing_mail else QuietArgumentParser)
                 parsed = parser.parse_args(argv)
+                if (getattr(parsed, "enable_claude_hook", False) or getattr(parsed, "disable_claude_hook", False)
+                        or getattr(parsed, "reception_undo", False)):
+                    raise CLIArgumentError("Claude profile hook setup requires the local CLI")
                 if writing_mail and argv[1] == "send" and parsed.text is None and parsed.forward_of is None:
                     raise CLIArgumentError("Supply the message body inline with --text")
                 result = main._parse_and_run(selected_root, argv, parser=parser)
         if not isinstance(result, dict):
-            return {"ok": False, "error_code": "CLI_RESULT_NOT_STRUCTURED", "_mcp_runtime": metadata}
-        return {**result, "_mcp_runtime": metadata}
+            result = {"ok": False, "error_code": "CLI_RESULT_NOT_STRUCTURED"}
     except CLIHelpRequested as exc:
         guide = help_text("msg", argv[1]) if writing_mail else exc.text
-        return {"ok": True, "help": guide, "_mcp_runtime": metadata}
-    except (CLIArgumentError, UnknownDeviceError) as exc:
-        return {"ok": False, "error_code": "CLI_ARGUMENT_ERROR", "error_message": str(exc), "_mcp_runtime": metadata}
-    except (OSError, ValueError, RuntimeError) as exc:
-        return {"ok": False, "error_code": type(exc).__name__, "error_message": str(exc), "_mcp_runtime": metadata}
+        result = {"ok": True, "help": guide}
+    except UnknownDeviceError as exc:
+        result = {**error_view(exc, local_arguments=True), "error_code": "CLI_ARGUMENT_ERROR"}
+    except CLIArgumentError as exc:
+        result = error_view(exc)
+        if writing_mail:
+            result["argument_example"] = _MAIL_TOOL_EXAMPLES[argv[1]]
+    except Exception as exc:
+        result = error_view(exc, local_arguments=True)
+        if isinstance(exc, LocalArgumentError) and exc.issue is LocalArgument.WAITING_CALLER:
+            # MCP tools have no --text-file option; show the tool-call form instead of the CLI command.
+            result["argument_example"] = _MAIL_TOOL_EXAMPLES["reply"]
+    return with_runtime(result, metadata)

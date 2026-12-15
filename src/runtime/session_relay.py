@@ -366,8 +366,15 @@ def _guarded_native(root, notice, mode, spec, *, source):
         if state == "accepted":
             placement = wake_recovery.observation(root, identifier).get("placement", "original_session")
             return _prior_admission(placement)
-        result = {"ok": False, "status": "unknown", "outcome": "unknown", "repeat_suppressed": True}
-        return _AdmissionConflict(result, awaiting_native_result=True) if state == "reserved" else result
+        if state == "ledger_busy":
+            result = {"ok": False, "status": "unknown", "outcome": "not_submitted",
+                      "diagnostic_code": "wake_ledger_busy", "repeat_suppressed": True}
+            return _AdmissionConflict(result, awaiting_native_result=True, ledger_busy=True)
+        if state == "reserved":
+            result = {"ok": False, "status": "unknown", "outcome": "unknown",
+                      "diagnostic_code": "admission_in_progress", "repeat_suppressed": True}
+            return _AdmissionConflict(result, awaiting_native_result=True)
+        return {"ok": False, "status": "unknown", "outcome": "unknown", "repeat_suppressed": True}
     try:
         # The local call may demand immediate delivery even on a queue-capable letter.
         if notice.get("client") == "claude" and mode == "send_now":
@@ -417,7 +424,11 @@ def notify_local(root, notice, *, selected_mode=None):
     return result
 
 
-def _notify_once(root, notice, queue, *, route="relay"):
+_LEDGER_BUSY_MAX_TRIES = 5
+_LEDGER_BUSY_MAX_WINDOW_SECONDS = 120
+
+
+def _notify_once(root, notice, queue, *, route="relay", delivery_attempt=None):
     # Reserve durably before calling a host. A crash after reservation can
     # leave an unknown outcome; redelivery must not start a second model turn.
     from src.runtime import mail_contact, wake_recovery
@@ -432,7 +443,9 @@ def _notify_once(root, notice, queue, *, route="relay"):
             attempted = earlier.pop("_routes", [])
             until = earlier.pop("settle_until", 0)
             rejected = earlier.pop("_not_submitted", False)
-            if row and (route in attempted or not rejected):
+            busy_tries = int(earlier.pop("_ledger_busy_tries", 0) or 0)
+            busy_since = earlier.pop("_ledger_busy_since", None)
+            if row and not busy_tries and (route in attempted or not rejected):
                 if rejected:
                     placement = wake_recovery.observation(root, notice["id"]).get("placement")
                     if placement:
@@ -454,23 +467,92 @@ def _notify_once(root, notice, queue, *, route="relay"):
             native = _guarded_native(root, native_notice, mode, spec, source="relay")
             receipt = delivery_contract.acceptance(native, mode, spec)
             result = {"status": native.get("status", "unknown"), "delivery_receipt": receipt}
-            detail = mail_contact.native_recipe_signal(native)
+            detail = mail_contact.native_recipe_signal(native, notice.get("client"))
             if detail and receipt.get("scope") == "unknown":
                 result["recipe_feedback"] = detail
             if native.get("awaiting_native_result"):
+                diag = mail_contact._code(native.get("diagnostic_code"))
+                if diag:
+                    result["diagnostic_code"] = diag
+                if native.get("ledger_busy"):
+                    now_t = time.time()
+                    tries = busy_tries + 1
+                    first_ts = float(busy_since) if isinstance(busy_since, (int, float)) else now_t
+                    att_num = delivery_attempt if type(delivery_attempt) is int else 0
+                    if (tries >= _LEDGER_BUSY_MAX_TRIES
+                            or att_num >= _LEDGER_BUSY_MAX_TRIES
+                            or (now_t - first_ts) >= _LEDGER_BUSY_MAX_WINDOW_SECONDS):
+                        terminal_saved = {
+                            "status": "unknown",
+                            "outcome": "not_submitted",
+                            "delivery_receipt": receipt,
+                            "diagnostic_code": "wake_ledger_busy",
+                            "_routes": [*attempted, route],
+                            "_not_submitted": True,
+                        }
+                        with db:
+                            db.execute("UPDATE notices SET result=? WHERE id=?",
+                                       (_json(terminal_saved).decode(), notice["id"]))
+                        return _AdmissionConflict({
+                            "status": "unknown",
+                            "outcome": "not_submitted",
+                            "delivery_receipt": receipt,
+                            "diagnostic_code": "wake_ledger_busy",
+                            "repeat_suppressed": True,
+                            "ledger_busy": True,
+                        })
+                    # No host call happened. "outcome" keeps _legacy_admission from reading
+                    # this row as an unknown admission that blocks other routes.
+                    pending_busy = {
+                        "_ledger_busy_tries": tries,
+                        "_ledger_busy_since": first_ts,
+                        "_routes": attempted,
+                        "status": "unknown",
+                        "outcome": "not_submitted",
+                        "_not_submitted": True,
+                    }
+                    with db:
+                        db.execute("INSERT OR REPLACE INTO notices VALUES (?,?)",
+                                   (notice["id"], _json(pending_busy).decode()))
+                    if native.get("outcome") == "not_submitted":
+                        result["outcome"] = "not_submitted"
+                    conflict = {
+                        **result,
+                        "awaiting_native_result": True,
+                        "repeat_suppressed": True,
+                        "ledger_busy": True,
+                    }
+                    return _AdmissionConflict(conflict) if isinstance(native, _AdmissionConflict) else conflict
                 with db:
                     if row:
                         db.execute("UPDATE notices SET result=? WHERE id=?", (row[0], notice["id"]))
                     else:
                         db.execute("DELETE FROM notices WHERE id=?", (notice["id"],))
-                conflict = {**result, "awaiting_native_result": True, "repeat_suppressed": True}
+                conflict = {
+                    **result,
+                    "awaiting_native_result": True,
+                    "repeat_suppressed": True,
+                }
                 return _AdmissionConflict(conflict) if isinstance(native, _AdmissionConflict) else conflict
-            for field in ("ok", "original_accepted", "session_accepted", "current_turn_accepted",
-                          "submitted", "send_attempted", "native_write_confirmed"):
+            for field in ("ok", *wake_recovery.WRITE_EVIDENCE):
                 if type(native.get(field)) is bool:
                     result[field] = native[field]
+            diag = mail_contact._code(native.get("diagnostic_code"))
+            if diag:
+                result["diagnostic_code"] = diag
+            err = mail_contact._code(native.get("error_code"), upper=True)
+            if err:
+                result["error_code"] = err
+            if native.get("listener_state") in {"live", "listener_unverified"}:
+                result["listener_state"] = native["listener_state"]
+            static_reason = wake_recovery.static_wake_reason(native)
+            if static_reason:
+                result["static_reason"] = static_reason
             if native.get("outcome") == "unknown":
                 result["outcome"] = "unknown"
+            elif native.get("outcome") == "not_submitted" and receipt.get("scope") == "unknown":
+                conflict = native.get("ok") is True or any(native.get(key) is True for key in wake_recovery.WRITE_EVIDENCE)
+                result["outcome"] = "unknown" if conflict else "not_submitted"
         except Exception:
             result = {"status": "unknown", "outcome": "unknown"}
         with db:
@@ -489,18 +571,27 @@ def _schedule_recovery(root, route, peer, notice, result):
         return {"id": notice["id"], "status": "awaiting_native_result", "scheduled": False}
     try:
         if conflict:
-            recovery = wake_recovery.remember(root, notice, {"status": "native_not_attempted_conflict", "submitted": False},
-                                              route=route, peer=peer, admission_conflict=True)
+            recovery = wake_recovery.remember(
+                root, notice, {"status": "native_not_attempted_conflict", "submitted": False},
+                route=route, peer=peer, admission_conflict=True,
+                ledger_busy=bool(result.get("ledger_busy")),
+            )
         else:
             recovery = wake_recovery.remember(root, notice, result, route=route, peer=peer)
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
         return {"id": notice["id"], "scheduled": False, "status": "unverified"}
     if recovery.get("scheduled"):
-        return {**recovery, "worker": wake_worker.resume(root)}
+        try:
+            worker = wake_worker.normalize_worker_for_wire(wake_worker.ensure(root))
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            worker = "unconfirmed"
+        return {**recovery, "worker": worker}
+    if recovery.get("parked"):
+        return {**recovery, "scheduled": False, "parked": True, "worker": "no_work"}
     return recovery
 
 
-def _receive(settings, source, envelope, notice, request_report=False, *, route="relay"):
+def _receive(settings, source, envelope, notice, request_report=False, *, route="relay", delivery_attempt=None):
     result = messages.handle(settings.root, "deliver", envelope)
     stored = result["message"]
     item = {"id": result["id"], "seq": result["seq"], "inbox_status": result["status"]}
@@ -519,20 +610,44 @@ def _receive(settings, source, envelope, notice, request_report=False, *, route=
         item["session_notification"] = {"status": "unverified_reply_origin"}
     else:
         queue = stored["recipient_endpoint"].get("delivery") == "queue"
-        item["session_notification"] = _notify_once(settings.root, notice, queue, route=route)
-        recovery = _schedule_recovery(settings.root, route, source, notice, item["session_notification"])
-        if recovery.get("scheduled") or recovery["status"] == "unverified":
+        item["session_notification"] = _notify_once(
+            settings.root, notice, queue, route=route, delivery_attempt=delivery_attempt
+        )
+        _mark_unverified_placement(item["session_notification"], notice.get("client"))
+        recovery =_schedule_recovery(settings.root, route, source, notice, item["session_notification"])
+        if recovery.get("scheduled") or recovery.get("static") or recovery["status"] == "unverified":
             item["wake_recovery"] = recovery
     if request_report and not item["session_notification"].get("awaiting_native_result"):
         item["_report"] = _report(settings, source, envelope, item)
     return item
 
 
+def _mark_unverified_placement(result, client):
+    """R06 (Antigravity review RV-CLAUDE-02, AG-04 4C on the real entry): a host whose client contract never verifies
+    where a busy notice lands (busy_placement 'unverified', e.g. Antigravity's sidecar) reports 'original_session' on
+    acceptance; mark it so the report and views do not claim the original session. Never breaks the caller."""
+    try:
+        if (isinstance(result, dict) and not result.get("placement")
+                and (result.get("delivery_receipt") or {}).get("scope") == "original_session"
+                and client and sessions.descriptor(client).get("busy_placement") == "unverified"):
+            result["placement"] = "unverified"
+    except Exception:
+        pass
+    return result
+
+
 def _report(settings, source, envelope, item):
     identifier = report_id(source, envelope["id"])
     notice = item["session_notification"]
     placement = notice.get("delivery_receipt", {}).get("scope", "unknown")
-    status = _PLACEMENT_STATUS.get(placement, notice["status"])
+    if placement == "original_session" and notice.get("placement") == "unverified":
+        # R06 (AG-04 4C): a client whose contract never verifies placement (Antigravity's sidecar) is not reported
+        # as admitted into the original session; the strict v1 report carries no 'unverified', so it says unknown
+        # (under-reporting is allowed, over-reporting is not). The letter's inbox arrival is still reported.
+        placement = "unknown"
+        status = "unknown"
+    else:
+        status = _PLACEMENT_STATUS.get(placement, notice["status"])
     if not valid_progress(status, placement):
         status, placement = "unknown", "unknown"
     data = {"schema": REPORT_SCHEMA, "message_id": envelope["id"], "inbox_status": "received",
@@ -633,9 +748,13 @@ async def _next(settings, js, sub, seconds):
             raise ValueError("The relay denied access to this device's consumer")
         return None
     msg = batch[0]
+    raw_attempt = getattr(getattr(msg, "metadata", None), "num_delivered", None)
+    delivery_attempt = raw_attempt if type(raw_attempt) is int else None
     try:
         sender, letter, notice, request_report = _unpack(settings, msg.subject, msg.data)
-        item = await asyncio.to_thread(_receive, settings, sender, letter, notice, request_report)
+        item = await asyncio.to_thread(
+            _receive, settings, sender, letter, notice, request_report, delivery_attempt=delivery_attempt
+        )
     except (ValueError, UnicodeError, RecursionError, sqlite3.IntegrityError):
         await msg.term()
         return {"status": "rejected", "stream_seq": msg.metadata.sequence.stream}

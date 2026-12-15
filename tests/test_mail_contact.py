@@ -156,12 +156,36 @@ class ContactTests(unittest.TestCase):
         self.assertTrue(report["ok"], report)
         later = self.call(self.a,"status","a1","--as-client","writer","--as-session","one")
         self.assertEqual(later["recipient_observation"]["reply_intent"],"no_reply")
+        self.assertEqual(later["expected_change"], "blocked_until_conditions_change")
         self.assertTrue(later["recipient_observation"]["work_at"])
         self.assertNotIn("original private text",str(later))
         wrong = self.call(self.a,"status","a1","--as-client","writer","--as-session","other")
         self.assertFalse(wrong["ok"])
+        self.assertNotIn("expected_change", wrong)
         self.assertNotIn("review next week",str(wrong))
         self.assertFalse(self.call(self.a,"recall","a1","--as-client","writer","--as-session","one")["ok"])
+
+    def test_sender_next_evidence_describes_events_without_forecasting_reply_or_time(self):
+        def event(state, *, intent=None, work=None, reply=None, wake=None):
+            return contact._expected_change({
+                "delivery": {"state": state}, "dispatch": {"intent": intent},
+                "follow_up": {"recipient_report": {"work_state": work, "reply_intent": reply},
+                              "wake_action": {"state": wake}},
+            })
+
+        for state in ("withdrawn", "replied", "mailbox_received", "failed"):
+            self.assertEqual(event(state, reply="will_reply"), "none_required")
+        self.assertEqual(event("read", intent="inform"), "none_required")
+        self.assertEqual(event("read", intent="invite"), "none_required")
+        self.assertEqual(event("read", intent="request_reply"), "linked_reply")
+        self.assertEqual(event("read", intent="request_reply", reply="no_reply"), "none_required")
+        self.assertEqual(event("read", intent="request_action"), "work_update_or_reply")
+        self.assertEqual(event("read", work="completed", reply="will_reply"), "linked_reply")
+        self.assertEqual(event("read", work="in_progress", reply="no_reply"), "work_update")
+        self.assertEqual(event("pending_wake", wake="stopped"), "none_scheduled")
+        self.assertEqual(event("pending_wake", wake="recovery_scheduled"), "wake_attempt")
+        self.assertEqual(event("pending_wake", wake="check_same_id"), "evidence_for_same_id")
+        self.assertEqual(event("unknown"), "evidence_for_same_id")
 
     def test_forced_peer_cannot_query_other_session(self):
         messages.handle(self.b,"deliver",self.original)

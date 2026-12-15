@@ -117,10 +117,11 @@ def _existing(connection, receipt):
     stored["delivery_mode"] = "queue"
     stored["current_turn_accepted"] = False
     if os.path.normcase(row[1]) != os.path.normcase(receipt["codex_home"]):
-        return _unknown(stored, "CODEX_HOME_CONFLICT")
+        return _unknown(stored, "CODEX_HOME_CONFLICT", replayed=True, repeat_suppressed=True)
     if row[4]:
-        return {"ok": True, "status": "already_queued", "model_status": "unverified", **stored}
-    return _unknown(stored)
+        return {"ok": True, "status": "already_queued", "model_status": "unverified",
+                "replayed": True, "repeat_suppressed": True, **stored}
+    return _unknown(stored, replayed=True, repeat_suppressed=True)
 
 
 def _failure_details(process):
@@ -229,18 +230,25 @@ def _submit_locked(root, identifier, session, steer=False, idle_only=False, code
     from src.adapters import codex_receiver
     previous_native = codex_receiver.peek(root, session, identifier, notice)
     if previous_native is not None:
-        return {**receipt, **previous_native}
+        return {**receipt, **previous_native, "replayed": True, "repeat_suppressed": True}
     if not force_queue:
         native = codex_receiver.notify(root, session, notice, identifier)
         if native.get("status") != "not_registered":
             # Once native submission was reserved, an unknown outcome must never
             # fall through to the queue and create a duplicate model turn.
-            return {**receipt, **native}
+            return {**receipt, **native,
+                    **({"replayed": True, "repeat_suppressed": True} if native.get("status") == "already_admitted" else {})}
         return {**receipt, **native, "ok": False, "status": "requires_activation",
                 "requires_activation": True, "gui_required": False,
                 "delivery_mode": "send_now", "error_code": "CODEX_NATIVE_RECEIVER_REQUIRES_REGISTRATION",
-                "next_action": "Register this native host from its own Codex executor with xdev ai --register. Use --queue only when delayed delivery is explicitly intended."}
-    cli = _cli()
+                "next_action": "Register this native host from its own Codex chat via local MCP (xdev_msg action='whoami'). Use --queue only when delayed delivery is explicitly intended."}
+    try:
+        cli = _cli()
+    except (OSError, RuntimeError):
+        # Selecting the executable precedes both the queue reservation and the host call.
+        return {**receipt, "ok": False, "status": "requires_activation", "submitted": False,
+                "outcome": "not_submitted", "delivery_mode": "queue", "error_code": "CODEX_QUEUE_CLI_UNAVAILABLE",
+                "next_action": "Set XDEV_CODEX_CLI to the installed Codex executable and check the original letter ID."}
     receipt["cli_path"] = str(cli)
     argv = [str(cli), "queue", "--thread", session, "--message", notice]
     with closing(_admissions(root)) as connection:

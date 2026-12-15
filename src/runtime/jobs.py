@@ -7,6 +7,7 @@ import codecs
 import contextlib
 import ctypes
 from ctypes import wintypes
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -183,7 +184,8 @@ def _launch(base: Path, job_id: str) -> None:
 
 
 def launch_user_worker(name: str, base: Path, argv: list[str], *, reusable: bool = False,
-                       resume_at_logon: bool = False) -> None:
+                       resume_at_logon: bool = False, rehearsal_until: float | None = None,
+                       start: bool = True) -> None:
     """Run a local Python worker under the signed-in user's limited Task Scheduler token."""
     arguments = subprocess.list2cmdline(argv)
     # pythonw.exe avoids opening a console in the signed-in user's desktop.
@@ -194,22 +196,35 @@ def launch_user_worker(name: str, base: Path, argv: list[str], *, reusable: bool
         # Use the Scheduler service directly for a latency-sensitive delivery. Launching its
         # PowerShell CIM providers on every letter can take longer than the SSH call itself.
         logon = "$trigger=$def.Triggers.Create(9); $trigger.UserId=$sid; " if resume_at_logon else ""
+        rehearsal_guard = renewal = settings = ""
+        if rehearsal_until is not None:
+            if not resume_at_logon or not re.fullmatch(r"CrossDeviceCollab-Wake-[a-f0-9]{16}", name):
+                raise ValueError("Expected a root-scoped rehearsal wake task")
+            boundary = datetime.fromtimestamp(rehearsal_until, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            # Refuse to replace a same-named task whose principal or command no longer belongs to this root.
+            rehearsal_guard = (_worker_principal_ps() + "if ($task -and (!(" + _owned_worker_ps() + ") -or "
+                               "($task.Definition.RegistrationInfo.Source -and "
+                               "$task.Definition.RegistrationInfo.Source -cne 'xdev.wake-rehearsal.v1'))) { throw 'Unrelated task' }; ")
+            renewal = (f" -or $task.Definition.Triggers.Item(1).EndBoundary -cne '{boundary}' "
+                       "-or $task.Definition.RegistrationInfo.Source -cne 'xdev.wake-rehearsal.v1'")
+            settings = ("$def.RegistrationInfo.Source='xdev.wake-rehearsal.v1'; "
+                        f"$trigger.EndBoundary='{boundary}'; $def.Settings.DeleteExpiredTaskAfter='PT1M'; ")
         _scheduler(
             f"$name={_ps_literal(name)}; $exe={_ps_literal(pythonw)}; $argv={_ps_literal(arguments)}; "
             f"$cwd={_ps_literal(base)}; "
             "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
             "$service=New-Object -ComObject Schedule.Service; $service.Connect(); $folder=$service.GetFolder('\\'); "
             "try { $task=$folder.GetTask($name) } catch { if ($_.Exception.HResult -ne -2147024894) { throw }; $task=$null }; "
-            f"if (!$task -or $task.Definition.Triggers.Count -ne {int(resume_at_logon)} -or $task.Definition.Actions.Count -ne 1 -or "
-            "$task.Definition.Actions.Item(1).Arguments -cne $argv -or $task.Definition.Actions.Item(1).Path -ine $exe) { "
+            f"{rehearsal_guard}if (!$task -or $task.Definition.Triggers.Count -ne {int(resume_at_logon)} -or $task.Definition.Actions.Count -ne 1 -or "
+            f"$task.Definition.Actions.Item(1).Arguments -cne $argv -or $task.Definition.Actions.Item(1).Path -ine $exe{renewal}) {{ "
             "$def=$service.NewTask(0); $def.Principal.UserId=$sid; $def.Principal.LogonType=3; $def.Principal.RunLevel=0; "
             "$def.Settings.DisallowStartIfOnBatteries=$false; $def.Settings.StopIfGoingOnBatteries=$false; "
             "$def.Settings.ExecutionTimeLimit='PT0S'; $def.Settings.MultipleInstances=1; "
-            f"{logon}"
+            f"{logon}{settings}"
             "$action=$def.Actions.Create(0); $action.Path=$exe; $action.Arguments=$argv; $action.WorkingDirectory=$cwd; "
             "$acl='D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $sid + ')'; "
             "$task=$folder.RegisterTaskDefinition($name,$def,6,$sid,$null,3,$acl) }; "
-            "$null=$task.Run($null)"
+            + ("$null=$task.Run($null)" if start else "")
         )
         return
     _scheduler(
@@ -239,6 +254,35 @@ def launch_user_worker(name: str, base: Path, argv: list[str], *, reusable: bool
         "if (!$descriptor.Contains($ace)) { $registered.SetSecurityDescriptor($descriptor + $ace,0) }; "
         "Start-ScheduledTask -TaskName $name -TaskPath '\\'"
     )
+
+
+def _owned_worker_ps() -> str:
+    return ("$taskSid -eq $sid -and $task.Definition.Principal.LogonType -eq 3 "
+            "-and $task.Definition.Principal.RunLevel -eq 0 -and $task.Definition.Actions.Count -eq 1 "
+            "-and $task.Definition.Actions.Item(1).Type -eq 0 -and $task.Definition.Actions.Item(1).Path -ieq $exe "
+            "-and $task.Definition.Actions.Item(1).Arguments -ceq $argv "
+            "-and $task.Definition.Actions.Item(1).WorkingDirectory -ieq $cwd")
+
+
+def _worker_principal_ps() -> str:
+    # Windows may return either the local account name or its SID after registration.
+    return ("$taskSid=$null; if ($task) { $u=$task.Definition.Principal.UserId; "
+            "if ($u -eq $sid) { $taskSid=$sid } else { "
+            "$taskSid=([Security.Principal.NTAccount]::new($u)).Translate([Security.Principal.SecurityIdentifier]).Value } }; ")
+
+
+def remove_rehearsal_worker(name: str, base: Path, argv: list[str]) -> None:
+    """Delete only this user's exact explicitly tagged registration, never stop its process."""
+    if not re.fullmatch(r"CrossDeviceCollab-Wake-[a-f0-9]{16}", name):
+        raise ValueError("Expected a root-scoped rehearsal wake task")
+    _scheduler(
+        f"$name={_ps_literal(name)}; $exe={_ps_literal(Path(sys.executable).with_name('pythonw.exe'))}; "
+        f"$argv={_ps_literal(subprocess.list2cmdline(argv))}; $cwd={_ps_literal(base)}; "
+        "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
+        "$service=New-Object -ComObject Schedule.Service; $service.Connect(); $folder=$service.GetFolder('\\'); "
+        "try { $task=$folder.GetTask($name) } catch { if ($_.Exception.HResult -ne -2147024894) { throw }; exit 0 }; "
+        + _worker_principal_ps() + "if ($task.Definition.RegistrationInfo.Source -ceq 'xdev.wake-rehearsal.v1' -and "
+        + _owned_worker_ps() + ") { $folder.DeleteTask($name,0) }")
 
 
 def _unregister(base: Path, job_id: str) -> None:

@@ -11,6 +11,19 @@ TEMPLATE = "xdev.receiver.v1"
 PLACEMENTS = {"current_turn", "next_turn", "original_session"}
 MAX_CATALOGS = 8
 MAX_CLIENTS = 128
+MAPPING_REPAIR_REASONS = frozenset({"no_semantic_mapping", "mapped_tool_absent", "input_schema_mismatch",
+                                    "output_schema_mismatch", "missing_original_lookup", "read_only_mapping",
+                                    "tool_effect_mismatch"})
+
+
+class CatalogAck(dict):
+    """Result carrying xdev's local observations of an authorized MCP catalog."""
+
+
+def placement_allows(mode, placements):
+    if mode == "queue":
+        return "next_turn" in placements or "original_session" in placements
+    return mode == "send_now" and "current_turn" in placements
 
 
 def sources(root, client=None):
@@ -107,19 +120,21 @@ def discover(root, client=None, session=None):
     evidence = []
     routes = []
     incomplete = False
-    for name, binding in sources(root, client).items():
+    grants = sources(root, client)
+    for name, binding in grants.items():
         entry = {"provider": name}
         evidence.append(entry)
         try:
             if binding.get("type") == "mcp-stdio":
                 from src.adapters import mcp_catalog
 
-                info, identity = mcp_catalog.call(root, binding, session)
+                info, identity = mcp_catalog.call(root, binding, session, provider=name)
                 entry.update(status=info.get("status", "advertised"), clients={binding["client"]: info})
                 if identity is not None:
                     routes.append(
                         {
                             "provider": name,
+                            "grants": grants,
                             "mcp": binding,
                             "identity": identity,
                             "session": session,
@@ -180,22 +195,24 @@ def discover(root, client=None, session=None):
 def submit(root, route, notice):
     from src.adapters import portable
 
-    requested = "next_turn" if notice["mode"] == "queue" else "current_turn"
-    if requested not in route["placements"] and not (
-        requested == "next_turn" and "original_session" in route["placements"]
-    ):
+    if not placement_allows(notice["mode"], route["placements"]):
         return {"status": "placement_unavailable"}
     if "mcp" in route:
         from src.adapters import mcp_catalog
 
-        info, ack = mcp_catalog.call(root, route["mcp"], route["session"], notice, route["identity"])
-        # A normal non-admission here follows read-only checks. Exceptions after
-        # tools/call may follow a write, and remain unknown at the caller.
-        return (
-            ack
-            if ack is not None
-            else {"status": "requires_activation", "reason": info.get("reason", info.get("status"))}
-        )
+        def grant_current():
+            return sources(root, route["mcp"]["client"]) == route["grants"]
+
+        if not grant_current():
+            return {"status": "requires_activation", "reason": "catalog_grant_changed_before_submit"}
+        info, ack = mcp_catalog.call(root, route["mcp"], route["session"], notice, route["identity"],
+                                     provider=route["provider"], grant_current=grant_current)
+        result = ack if ack is not None else {
+            "status": "requires_activation", "reason": info.get("reason", info.get("status"))
+        }
+        if info.get("adapter_contract"):
+            return CatalogAck(result, adapter_contract=info["adapter_contract"])
+        return CatalogAck(result)
     answer = _call(
         route["argv"],
         root,
@@ -211,6 +228,9 @@ def submit(root, route, notice):
     ack = answer.get("ack")
     if not portable._matches_notice(ack, notice):
         return None
-    if ack.get("status") == "accepted" and ack.get("placement") not in route["placements"]:
+    if ack.get("status") == "accepted" and (
+        ack.get("placement") not in route["placements"]
+        or not placement_allows(notice["mode"], [ack["placement"]])
+    ):
         return None
     return ack

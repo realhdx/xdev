@@ -14,6 +14,7 @@ import threading
 import time
 
 from src.runtime.device_names import DeviceDirectory
+from src.runtime.diagnostics import receipt_view
 
 
 _ROUTING = ContextVar("xdev_call_routing", default=None)
@@ -237,9 +238,8 @@ def _json_request(argv, wire, timeout):
                              "REMOTE HOST IDENTIFICATION HAS CHANGED!" in line for line in lines):
             raise JsonRequestError("SSH_HOST_KEY_REJECTED", "SSH could not verify the host key. "
                                    "Confirm the remote host fingerprint independently before updating the trusted key.")
-        detail = next((line[:300] for line in lines if line and not line.startswith("#< CLIXML")), "")
-        raise JsonRequestError("SSH_TRANSPORT_ERROR", detail or
-                               "Remote protocol did not return one valid bounded JSON response line.")
+        raise JsonRequestError("SSH_TRANSPORT_ERROR",
+                               "Remote protocol did not return one valid bounded JSON response line. Check the paired SSH connection.")
     finally:
         _cleanup_process(proc)
 
@@ -269,6 +269,9 @@ def peer_request(target, message, timeout, *, root=None, direct=False):
     if len(wire) > 1_000_000:
         raise ValueError("Request exceeds 1 MB")
     try:
-        return _json_request(args, wire, timeout)
+        result = _json_request(args, wire, timeout)
+        if message.get("service") in {"msg", "ai"} and result.get("ok") is False:
+            return receipt_view(result, from_peer=True)
+        return result
     except JsonRequestError as exc:
         return {"ok": False, "error_code": exc.code, "outcome": "unknown", "error_message": str(exc)}

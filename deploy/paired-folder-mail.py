@@ -108,7 +108,8 @@ def put(path, obj):
 
 def run_cli(cfg, args):
     env = os.environ.copy()
-    env.pop("CODEX_THREAD_ID", None)
+    for variable in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT"):
+        env.pop(variable, None)
     cmd = [
         sys.executable,
         "-I",
@@ -314,8 +315,9 @@ def claim_letters(db, cfg, call, counts, actual_inbox):
             try:
                 mid = ident(m["id"])
                 body = m["text"]
-                if not isinstance(body, str) or len(body.encode("utf8")) > MAX_BYTES:
-                    raise ValueError("inbound_too_large")
+                if not isinstance(body, str):
+                    raise ValueError("invalid_text")
+                size = len(body.encode("utf8"))
                 obj = dict(
                     id=mid,
                     subject=m.get("subject") or m.get("subject_preview"),
@@ -326,6 +328,10 @@ def claim_letters(db, cfg, call, counts, actual_inbox):
                 )
                 if m.get("communication_intent"):
                     obj["communication_intent"] = m["communication_intent"]
+                if size > MAX_BYTES:
+                    # Never skip silently: a status marker, like recall/archive, says how to read it with xdev.
+                    obj = {"id": mid, "status": "too_large_for_folder", "text_bytes": size, "max_bytes": MAX_BYTES,
+                           "read_with": f"xdev msg read {mid} --as-client {CLIENT} --as-session {local['session']}"}
             except ValueError:
                 counts["rejected"] += 1
             else:
@@ -348,7 +354,7 @@ def claim_letters(db, cfg, call, counts, actual_inbox):
                             "INSERT OR IGNORE INTO letters(id,exported,receipt) VALUES(?,1,?)",
                             (mid, has_read),
                         )
-                        counts["exported"] += 1
+                        counts["too_large" if "status" in obj else "exported"] += 1
         with db:
             db.execute("UPDATE settings SET cursor=? WHERE id=1", (seq,))
         cursor = seq
@@ -405,6 +411,10 @@ CONTROL_VALUES = {
     "work_state": ("pending","in_progress","blocked","completed"),
     "reply_intent": ("undecided","will_reply","no_reply"),
 }
+# Static codes raised by checked_request and check_control. Any other error text stays "invalid_request".
+REQUEST_REASONS = {"invalid_operation", "invalid_fields", "invalid_identifier", "invalid_intent", "invalid_subject",
+                   "invalid_text", "invalid_control_action", "invalid_control_fields", "invalid_control_value",
+                   "missing_work_state_or_reply_intent", "invalid_ttl", "invalid_version", "invalid_reason"}
 
 
 def check_control(obj):
@@ -599,6 +609,11 @@ def transact(db, cfg, slot, op, obj, call, actual_inbox):
             "reason": "not_in_enrolled_inbox",
             "message_id": mid,
         }
+    if slot == "read" and actual_inbox is not None and db.execute(
+        "SELECT 1 FROM inbox.messages WHERE id=? AND length(CAST(text AS BLOB))>?", (mid, MAX_BYTES)
+    ).fetchone():
+        # The folder holds only a too_large_for_folder marker; acknowledging it never records a read.
+        return {"op_id": op, "status": "rejected", "reason": "too_large_for_folder", "message_id": mid}
     with db:
         db.execute(
             "INSERT OR IGNORE INTO ops VALUES(?,?,?,?,?)",
@@ -692,7 +707,7 @@ def step(state, call=run_cli):
         db.execute("CREATE TABLE IF NOT EXISTS control_results(op TEXT PRIMARY KEY COLLATE NOCASE, result TEXT)")
         for name in SLOTS:
             safe_path(folder / name)
-        counts = dict(exported=0, handled=0, rejected=0, unknown=0)
+        counts = dict(exported=0, too_large=0, handled=0, rejected=0, unknown=0)
         actual_inbox = attach_inbox(db, cfg)
         if actual_inbox:
             refresh_materialized_mail(db, cfg)
@@ -720,11 +735,11 @@ def step(state, call=run_cli):
                         result = control(db, cfg, op, request, bounded_call)
                     else:
                         result = transact(db, cfg, slot, op, request, bounded_call, actual_inbox)
-                except ValueError:
+                except ValueError as exc:
                     result = {
                         "op_id": op,
                         "status": "rejected",
-                        "reason": "invalid_request",
+                        "reason": str(exc) if str(exc) in REQUEST_REASONS else "invalid_request",
                         "message_id": None,
                     }
                 dest = folder / "results" / (op + ".json")

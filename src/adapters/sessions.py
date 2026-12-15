@@ -6,6 +6,7 @@ import unicodedata
 from copy import deepcopy
 from pathlib import PurePosixPath, PureWindowsPath
 from uuid import UUID
+from src.runtime.diagnostics import LocalArgument, LocalArgumentError
 
 
 ADAPTERS = {
@@ -99,6 +100,14 @@ def client_name(value):
     return value
 
 
+def physical_client(value):
+    """Map an adapter route alias (such as claude-channel) to its underlying chat client."""
+    if not isinstance(value, str):
+        return value
+    spec = ADAPTERS.get(value)
+    return (spec.get("physical_client") if isinstance(spec, dict) else None) or value
+
+
 def descriptor(client):
     if client_name(client) in ADAPTERS:
         return deepcopy(ADAPTERS[client])
@@ -108,10 +117,17 @@ def descriptor(client):
             "binding_modes": ["explicit_sessions", "host_resolves_address", "resident_host", "negotiated_catalog"],
             "model_processing": "unverified",
             "acceptance_rules": [
-                {"scope": scope, "all": {"ok": True, "status": ["admitted", "already_admitted"],
-                                         "admission_evidence": "portable_host_ack",
-                                         "host_placement": scope}}
-                for scope in ("current_turn", "original_session")]}
+                *[
+                    {"scope": scope, "all": {"ok": True, "status": ["admitted", "already_admitted"],
+                                             "admission_evidence": "portable_host_ack",
+                                             "host_placement": scope}}
+                    for scope in ("current_turn", "original_session")
+                ],
+                {"scope": "next_turn", "all": {"ok": True, "status": ["admitted", "already_admitted"],
+                                               "admission_evidence": "portable_host_ack",
+                                               "host_placement": ["current_turn", "next_turn"],
+                                               "delivery_mode": "queue"}},
+            ]}
 
 
 def canonical_session(client, session):
@@ -129,9 +145,9 @@ def canonical_session(client, session):
         try:
             canonical = str(UUID(raw))
         except (ValueError, TypeError, AttributeError) as exc:
-            raise ValueError("Supply the canonical UUID of the existing " + client + " chat") from exc
+            raise LocalArgumentError(LocalArgument.CHAT_UUID) from exc
         if canonical != raw.lower():
-            raise ValueError("Supply the canonical UUID of the existing " + client + " chat")
+            raise LocalArgumentError(LocalArgument.CHAT_UUID)
         return prefix + canonical
     if not re.fullmatch(spec["session_pattern"], session):
         raise ValueError("Supply the ID of an existing " + client + " session")
@@ -158,8 +174,12 @@ def _readiness_answer(found, public_details):
     if not isinstance(found, dict) or not isinstance(found.get("state"), str) or found["state"] not in READINESS_STATES:
         return False
     if found.keys() - {"state", "status", "reason", "resolution", "error_code", "next_action", "excluded_route",
-                       "queue_registration"}:
+                       "queue_registration", "policy_storage", "host_version"}:
         return False
+    if "host_version" in found:
+        from src.adapters.recipe_guidance import numeric_version
+        if "host_version" not in public_details or not numeric_version(found["host_version"], local=True):
+            return False
     status = found.get("status")
     if found["state"] == "not_ready":
         if not isinstance(status, str) or status not in READINESS_NOT_READY_STATUSES:
@@ -167,10 +187,10 @@ def _readiness_answer(found, public_details):
     elif "status" in found:
         return False
     return all(isinstance(value, str) and value in public_details.get(key, ())
-               for key, value in found.items() if key not in ("state", "status"))
+               for key, value in found.items() if key not in ("state", "status", "host_version"))
 
 
-def readiness(root, client, session, profile=None, *, refresh=False, allow_queue=False):
+def readiness(root, client, session, profile=None, *, refresh=False, allow_queue=False, describe_local=False):
     """Ask a built-in adapter whether it could attempt a wake at this exact address now.
 
     A provider may define readiness(root, session[, profile]); the profile is passed only when the
@@ -191,6 +211,8 @@ def readiness(root, client, session, profile=None, *, refresh=False, allow_queue
         options["refresh"] = True
     if client == "claude" and allow_queue:
         options["allow_queue"] = True
+    if client == "claude" and describe_local:
+        options["describe_local"] = True
     found = hook(*args, **options)
     if not _readiness_answer(found, getattr(adapter, "READINESS_DETAILS", {})):
         raise ValueError("A client adapter returned an invalid readiness answer")
@@ -217,6 +239,27 @@ def discover(root, client=None, session=None):
         return {"ok":True, "client":client, "session":session, "status":"configured_binding",
                 "probe":"read_only", "model_calls":0}
     result, _ = host_catalog.discover(root, client, session)
+    # Offer one editable field map, even when several approved services need one.
+    # Leave names unset: a tool directory cannot establish delivery semantics.
+    unmapped = [
+        {"provider": provider["provider"], "client": name, "reason": info["reason"]}
+        for provider in result["providers"]
+        for name, info in provider.get("clients", {}).items()
+        if info.get("source") == "mcp_tools_list" and info.get("reason") in host_catalog.MAPPING_REPAIR_REASONS
+    ]
+    if unmapped:
+        from src.adapters.mcp_catalog import FIELDS
+        result["mapping_guide"] = {
+            "providers": unmapped,
+            "roles": {role: {"tool": None,
+                             "inputs": dict.fromkeys(sorted(inputs)),
+                             "outputs": dict.fromkeys(sorted(outputs))}
+                      for role, (inputs, outputs) in FIELDS.items()},
+            "next_action": ("Use the selected provider's public API documentation to fill the role names, "
+                            "field names and allowed placements in its local catalog settings. "
+                            "Run discovery for the exact original chat before sending a test letter."),
+            "reference": "design/host-discovery.md",
+        }
     if client is None:
         result.update(builtin_clients=sorted(ADAPTERS), configured_host_clients=portable.registered_hosts(root))
     return result
@@ -288,8 +331,12 @@ def submit(root, identifier, session, client="opencode", steer=False, idle_only=
     if profile:
         extra.append({"codex_home": codex_home, "claude_home": claude_home}[profile])
     options = {}
-    if client == "claude" and selected_mode in (None, "queue") and module.channel_eligible(item, session, claude_home):
-        options["allow_registered_channel"] = True
+    if client == "claude" and selected_mode in (None, "queue", "send_now"):
+        # P4 (1): a default send to the exact chat may use the hook reminder; the official channel stays queue-only.
+        if selected_mode != "send_now" and module.channel_eligible(item, session, claude_home, root=root):
+            options["allow_registered_channel"] = True
+        if module.file_hook_eligible(item, session, claude_home, root=root):
+            options["allow_file_hook"] = True
     if force_queue:
         if not spec.get("force_queue_option"):
             raise ValueError("This provider has no separate native queue option")

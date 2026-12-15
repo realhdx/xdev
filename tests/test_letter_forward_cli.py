@@ -14,6 +14,7 @@ from unittest.mock import patch
 from src.adapters import caller_context, inprocess_cli, sessions
 from src.cli import main
 from src.runtime import cli_result, letter_attachment, messages
+from src.runtime.diagnostics import LocalArgument
 
 
 A = {"device": "laptop", "client": "codex", "session": "00000000-0000-4000-8000-000000000001"}
@@ -144,6 +145,24 @@ class ForwardThroughCli(unittest.TestCase):
         with caller_context.bind_dsh(B["session"]), cli_result.capture(), self.assertRaisesRegex(ValueError, "65,536"):
             main._parse_and_run(self.roots["desktop"], ["msg", "reply", "first-letter", "--text-file", str(path)])
         self.admitted.assert_not_called()
+
+    def test_forward_body_and_subject_errors_keep_their_local_correction(self):
+        self.ok(A, "send", *target(B), "--id", "typed-source", "--text", ORIGINAL)
+        notified = self.admitted.call_count
+        subject = ("A subject is one nonempty line of up to 48 full-width or 96 half-width characters, "
+                   "without control characters. Put details in the body.", '--subject "Check export row counts"')
+        for extra, expected in ((["--text", "长" * 65537], LocalArgument.TEXT_LIMIT.value),
+                                (["--text", NOTE, "--subject", "S" * 97], subject)):
+            argv = ["forward", "typed-source", *target(C), *extra]
+            mcp = self.call(B, *argv)
+            with caller_context.bind_dsh(B["session"]), cli_result.capture(), \
+                    patch.object(main.transport, "home", return_value=self.roots["desktop"]):
+                cli = main.main(["msg", *argv])
+            for caller, result in (("mcp", mcp), ("cli", cli)):
+                with self.subTest(caller=caller, expected=expected[1]):
+                    self.assertEqual((result["ok"], result["error_code"]), (False, "ValueError"), result)
+                    self.assertEqual((result["error_message"], result.get("argument_example")), expected)
+        self.assertEqual(self.admitted.call_count, notified)
 
     def test_mixed_group_forward_keeps_copies_and_bytes_on_retry(self):
         names = self.enable_old_readers()

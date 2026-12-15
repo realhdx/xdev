@@ -8,7 +8,9 @@ MCP process environment or its transport session ID.
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+import hashlib
 import json
+import os
 import re
 from uuid import UUID
 
@@ -32,7 +34,14 @@ def _chat_uuid(value):
     return canonical if canonical == value.lower() else None
 
 
-def normalize(meta):
+def host_instance_digest(instance):
+    """Only a short opaque public resolve identifier can corroborate an originating process."""
+    if isinstance(instance, str) and re.fullmatch(r"[\w./:-]{1,128}", instance, re.ASCII):
+        return hashlib.sha256(instance.encode("ascii")).hexdigest()
+    return None
+
+
+def _normalize(meta, *, retain_catalog=False):
     """Recognize only proved per-call keys; malformed/conflicting IDs fail closed.
 
     Codex core supplies threadId and x-codex-turn-metadata.thread_id. Its
@@ -82,7 +91,8 @@ def normalize(meta):
         # Built-in identities retain their existing native provenance.
         from src.adapters import sessions
         address = meta["xdev/session"]
-        if not isinstance(address, Mapping) or set(address) != {"client", "session"}:
+        if (not isinstance(address, Mapping) or not {"client", "session"} <= set(address)
+                or set(address) - {"client", "session", "host_instance", "catalog"}):
             return _empty(source="invalid_mcp_meta")
         try:
             client = sessions.client_name(address["client"])
@@ -98,14 +108,25 @@ def normalize(meta):
     if not unique:
         return _empty()
     client, session = unique.pop()
-    return {"status": "ready", "client": client, "session": session,
-            "source": "xdev_session_meta" if "xdev/session" in meta and client not in {"codex", "opencode"} else client + "_mcp_meta"}
+    result = {"status": "ready", "client": client, "session": session,
+              "source": "xdev_session_meta" if "xdev/session" in meta and client not in {"codex", "opencode"} else client + "_mcp_meta"}
+    if retain_catalog and result["source"] == "xdev_session_meta":
+        instance = host_instance_digest(address.get("host_instance"))
+        catalog = address.get("catalog")
+        if instance and ("catalog" not in address or
+                         (isinstance(catalog, str) and re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", catalog))):
+            result["_catalog_witness"] = (instance, catalog)
+    return result
+
+
+def normalize(meta):
+    return _normalize(meta)
 
 
 @contextmanager
 def bind(meta):
     """Bind one request and restore its caller even when execution raises."""
-    token = _CALLER.set(normalize(meta))
+    token = _CALLER.set(_normalize(meta, retain_catalog=True))
     try:
         yield current()
     finally:
@@ -115,7 +136,62 @@ def bind(meta):
 def current():
     """Return a copy so downstream code cannot mutate another call's identity."""
     value = _CALLER.get()
-    return dict(value) if value is not None else _empty(source="unbound")
+    return {k: v for k, v in value.items() if k != "_catalog_witness"} if value is not None else _empty(source="unbound")
+
+
+def catalog_witness():
+    """Private, per-call correlation only. Nothing here grants a chat an address or a tool."""
+    return (_CALLER.get() or {}).get("_catalog_witness")
+
+
+def in_cli_chat_environment():
+    from src.runtime.cli_result import collecting
+    return (not collecting() and _CALLER.get() is None and
+            (bool(os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID")) or
+             os.environ.get("CLAUDE_CODE_CHILD_SESSION") not in (None, "", "0")))
+
+
+def cli_address_hint(root=None):
+    """Offer local CLI arguments. Shared tool processes and child sessions never inherit a chat."""
+    from src.runtime.cli_result import collecting
+    if collecting() or _CALLER.get() is not None or os.environ.get("CLAUDE_CODE_CHILD_SESSION") not in (None, "", "0"):
+        return None
+    codex = os.environ.get("CODEX_THREAD_ID")
+    claude = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if codex and claude:
+        return {"source": "cli_env", "status": "ambiguous", "verified": False}
+    if claude and not os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").strip():
+        return None
+    session = _chat_uuid(codex or claude)
+    if not session:
+        return None
+    client = "codex" if codex else "claude"
+    hint = {"source": "cli_env", "status": "suggested", "verified": False,
+            "client": client, "session": session, "from_args": ["--from-client", client, "--from-session", session]}
+    if root is not None:
+        multi_slot = False
+        has_pinned_mail = False
+        try:
+            if client == "claude":
+                from src.adapters import claude_file_hook
+                multi_slot = claude_file_hook.non_exited_slot_count(root, session) >= 2
+            from src.runtime import messages
+            has_pinned_mail = messages.has_profile_scoped_pending_mail(root, client, session)
+        except Exception:
+            multi_slot, has_pinned_mail = False, False
+        if multi_slot or has_pinned_mail:
+            env_prof = (os.environ.get("CLAUDE_CONFIG_DIR", "").strip() if client == "claude"
+                        else (os.environ.get("XDEV_CODEX_HOME") or os.environ.get("CODEX_HOME") or "").strip())
+            profile_hint = {
+                "needed": True,
+                "reason": "multiple_active_slots" if multi_slot else "profile_scoped_mail_present",
+                "note": "Pass --as-profile / --from-profile only to disambiguate multiple slots or access profile-pinned mail.",
+            }
+            if env_prof:
+                profile_hint["as_args"] = ["--as-client", client, "--as-session", session, "--as-profile", env_prof]
+                profile_hint["from_args"] = ["--from-client", client, "--from-session", session, "--from-profile", env_prof]
+            hint["profile_hint"] = profile_hint
+    return hint
 
 
 @contextmanager

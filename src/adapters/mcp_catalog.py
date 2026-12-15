@@ -62,7 +62,7 @@ def validate(binding):
         or ("submit" in roles and not placements)
     ):
         raise ValueError("Declare the placements the mapped submit operation supports")
-    if len(placements) > 1 and "mode" not in roles.get("submit", {}).get("inputs", {}):
+    if "submit" in roles and len(placements) > 1 and "mode" not in roles["submit"]["inputs"]:
         raise ValueError("A multi-mode MCP endpoint needs a mapped mode argument")
 
 
@@ -84,8 +84,11 @@ def _declared(binding, tools):
             placements = metadata.get("placements", [])
     resolved = {**binding, "accept_declared_roles": False, "roles": roles, "placements": placements}
     validate(resolved)
-    if binding.get("placements") and not set(placements).issubset(binding["placements"]):
-        raise ValueError("The advertised roles exceed the local placement grant")
+    if binding.get("placements") and "submit" in roles:
+        effective = sorted(set(binding["placements"]).intersection(placements))
+        if not effective:
+            raise ValueError("The advertised roles have no locally granted placement")
+        resolved["placements"] = effective
     return resolved
 
 
@@ -112,7 +115,59 @@ def _checked(mapping, tool, role):
         or any(not isinstance(props.get(field), dict) or props[field].get("type") != "string" for field in fields)
     ):
         return "input_schema_mismatch"
+    if not _can_report(tool.outputSchema, mapping.get("outputs", {}), {}):
+        return "output_schema_mismatch"
     return None
+
+
+def _possible(schema, check):
+    """Reject provable contradictions. A union needs at least one viable branch."""
+    if isinstance(schema, bool):
+        return schema
+    if not isinstance(schema, dict) or not check(schema):
+        return False
+    if any(not _possible(part, check) for part in schema.get("allOf", [])):
+        return False
+    return all(key not in schema or any(_possible(part, check) for part in schema[key])
+               for key in ("oneOf", "anyOf"))
+
+
+def _type_allows(schema, kind):
+    types = schema.get("type", kind)
+    return types == kind or isinstance(types, list) and kind in types
+
+
+def _can_report(schema, outputs, values):
+    if schema is None:
+        return True  # Unstructured hosts must still produce the exact runtime acknowledgment.
+
+    def object_matches(obj):
+        if not _type_allows(obj, "object"):
+            return False
+        props = obj.get("properties", {})
+        if not isinstance(props, dict):
+            return False
+        for meaning, field in outputs.items():
+            kind = "boolean" if meaning in {"original", "accepted"} else "string"
+            wanted = values.get(meaning)
+
+            def field_matches(rule):
+                if not _type_allows(rule, kind):
+                    return False
+                choices = [rule["const"]] if "const" in rule else rule.get("enum")
+                if choices is None:
+                    return True
+                value_type = bool if kind == "boolean" else str
+                return any(type(choice) is value_type and (wanted is None or choice == wanted) for choice in choices)
+
+            # Pattern-based field names can make a missing literal property valid.
+            # Leave those to runtime validation rather than executing host-supplied patterns here.
+            extra = True if obj.get("patternProperties") else obj.get("additionalProperties", True)
+            if not _possible(props.get(field, extra), field_matches):
+                return False
+        return True
+
+    return _possible(schema, object_matches)
 
 
 def _external_ref(value):
@@ -150,7 +205,37 @@ def _accepts(schema, arguments):
     return validator(schema, registry=Registry()).is_valid(arguments)
 
 
-async def _operation(api, binding, session, notice, expected):
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def scope(provider, binding):
+    """Opaque identity of one local grant. Launch arguments stay on the device."""
+    return "mcp." + _digest([provider, {**binding, "placements": sorted(binding.get("placements", []))}])
+
+
+def _contract(server, grant, binding, tools, provider):
+    roles = binding["roles"]
+    fingerprint = _digest([
+        server.name, server.version, sorted(binding["placements"]),
+        [[role, mapping, tools[mapping["tool"]].inputSchema, tools[mapping["tool"]].outputSchema]
+         for role, mapping in sorted(roles.items())],
+    ])
+    result = {
+        "template": "mcp.tools.v1",
+        "mapping_source": "provider_declared" if grant.get("accept_declared_roles") else "local_mapping",
+        "fingerprint": fingerprint, "scope": scope(provider, grant),
+        "baseline": "mcp.tools.v1", "observed": "mcp." + fingerprint,
+    }
+    # An implementation is free to supply arbitrary text in version. The hash
+    # still detects its change; only ordinary numeric versions go into receipts.
+    if isinstance(server.version, str) and re.fullmatch(r"v?\d{1,9}(?:\.\d{1,9}){0,3}", server.version, re.ASCII):
+        result["server_version"] = server.version
+    return result
+
+
+async def _operation(api, root, grant, session, notice, expected, provider, grant_current, progress):
+    binding = grant
     init = await api.initialize()
     if init.serverInfo.name != binding["server_name"]:
         raise ValueError("MCP server identity mismatch")
@@ -199,7 +284,10 @@ async def _operation(api, binding, session, notice, expected):
     if "resolve" not in roles or "submit" not in roles:
         info["reason"] = "read_only_mapping" if "resolve" in roles else "missing_original_lookup"
         return info, None
-    info.update(supported=True, template="mcp.tools.v1", placements=sorted(binding["placements"]))
+    contract = _contract(init.serverInfo, grant, binding, tools, provider)
+    info.update(supported=True, template=contract["template"], placements=sorted(binding["placements"]),
+                adapter_contract=contract)
+    progress["info"] = info
     if session is None:
         return info, None
     resolve = roles["resolve"]
@@ -216,31 +304,20 @@ async def _operation(api, binding, session, notice, expected):
     instance = read["instance"]
     if not isinstance(instance, str) or not IDENT.fullmatch(instance):
         raise ValueError("MCP lookup lacks an original host instance")
-    # Bind the inventory actually observed to the route. Re-openings verify both
-    # the same original host and the same mapped tool contracts before writing.
-    fingerprint = hashlib.sha256(
-        json.dumps(
-            [
-                init.serverInfo.name,
-                init.serverInfo.version,
-                sorted(binding["placements"]),
-                [
-                    [r, m, tools[m["tool"]].inputSchema, tools[m["tool"]].outputSchema]
-                    for r, m in sorted(roles.items())
-                ],
-            ],
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-    ).hexdigest()
-    identity = (instance, fingerprint)
-    if expected is not None and expected != identity:
-        info.update(status="unverified", reason="host_or_schema_changed_before_submit")
+    identity = (instance, contract["fingerprint"])
+    if expected is not None and expected[0] != instance:
+        info.update(status="unverified", reason="original_host_changed_before_submit")
         return info, None
+    # This connection has just listed, type-checked and resolved the updated
+    # contract. A change to the schema can be adopted here before any write.
+    if expected is not None and expected[1] != identity[1]:
+        contract.update(previous_fingerprint=expected[1], revalidated=True)
     info["status"] = "exact_original"
     if notice is None:
         return info, identity
     mode = notice["mode"]
+    if not host_catalog.placement_allows(mode, binding["placements"]):
+        return info, {"status": "placement_unavailable"}
     from src.adapters.notices import body as notice_body
 
     sender = notice["sender"]
@@ -265,22 +342,47 @@ async def _operation(api, binding, session, notice, expected):
     if not _accepts(tools[mapping["tool"]].inputSchema, args):
         info.update(status="unverified", reason="notice_arguments_outside_schema")
         return info, None
+    expected_ack = {"accepted": True, "session": session, "notice_id": notice["notice_id"]}
+    if not any(
+        host_catalog.placement_allows(mode, [placement])
+        and _can_report(tools[mapping["tool"]].outputSchema, mapping["outputs"],
+                        {**expected_ack, "placement": placement})
+        for placement in binding["placements"]
+    ):
+        info.update(status="unverified", reason="acknowledgement_outside_schema")
+        return info, None
+    from src.adapters import catalog_evidence, recipes
+
+    recipe = {field: contract[field] for field in ("scope", "baseline", "observed")}
+    policy = recipes.decide(root, binding["client"], session, **recipe)
+    if policy.get("recipe_state") == "history_unavailable" or policy.get("state") == "retired":
+        reason = "contract_retired" if policy.get("state") == "retired" else "recipe_policy_unverified"
+        info.update(status="unverified", reason=reason)
+        return info, None
+    if grant_current is not None and not grant_current():
+        info.update(status="unverified", reason="catalog_grant_changed_before_submit")
+        return info, None
+    token = catalog_evidence.begin(root, notice, **recipe, instance=instance, provider=provider)
+    progress["submitted"] = True
     ack = _output(await api.call_tool(mapping["tool"], args), mapping)
     if (
         ack["session"] != session
         or ack["notice_id"] != notice["notice_id"]
         or ack["accepted"] is not True
         or ack["placement"] not in binding["placements"]
+        or not host_catalog.placement_allows(mode, [ack["placement"]])
     ):
         raise ValueError("Unverified MCP target or placement acknowledgement")
-    return info, {
+    verified = {
         **{k: notice[k] for k in ("protocol", "client", "session", "message_id", "notice_id")},
         "status": "accepted",
         "placement": ack["placement"],
     }
+    catalog_evidence.accept(root, token, notice, verified)
+    return info, verified
 
 
-async def _run(root, binding, session, notice, expected, log):
+async def _run(root, binding, session, notice, expected, provider, grant_current, progress, log):
     try:
         from mcp import ClientSession
         from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -295,17 +397,24 @@ async def _run(root, binding, session, notice, expected, log):
         stdio_client(params, errlog=log) as (read, write),
         ClientSession(read, write, read_timeout_seconds=timedelta(seconds=20)) as api,
     ):
-        return await _operation(api, binding, session, notice, expected)
+        return await _operation(api, root, binding, session, notice, expected, provider, grant_current, progress)
 
 
-def call(root, binding, session=None, notice=None, expected=None):
+def call(root, binding, session=None, notice=None, expected=None, *, provider=None, grant_current=None):
+    progress = {}
     try:
         with open(os.devnull, "w") as log:
+            operation = _run(root, binding, session, notice, expected, provider, grant_current, progress, log)
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
-                return asyncio.run(_run(root, binding, session, notice, expected, log))
+                return asyncio.run(operation)
             with ThreadPoolExecutor(max_workers=1) as pool:
-                return pool.submit(asyncio.run, _run(root, binding, session, notice, expected, log)).result()
-    except (ImportError, ExceptionGroup, OSError, RuntimeError, TimeoutError) as exc:
+                return pool.submit(asyncio.run, operation).result()
+    except Exception as exc:
+        if notice is not None:
+            info = progress.get("info", {})
+            if progress.get("submitted"):
+                return info, {"status": "unknown", "reason": "submit_ack_unverified"}
+            return {**info, "status": "unverified", "reason": "pre_submit_check_failed"}, None
         raise ValueError("MCP catalog or tool response was not verified") from exc

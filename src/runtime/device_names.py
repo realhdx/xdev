@@ -1,12 +1,35 @@
 """Resolve xdev device addresses and their separate, explicitly configured SSH targets."""
 
 import os
+from pathlib import Path
 import re
 import socket
 import unicodedata
 
 REPORT_CARRIERS = ("relay", "sqs", "github")
 MAIL_ROUTES = ("direct", "ssh", *REPORT_CARRIERS)
+
+
+def nondefault_windows_root(root):
+    """Protect the signed-in user's installation even in an isolated launch environment."""
+    import ctypes
+    import winreg
+    try:
+        folder = ctypes.create_unicode_buffer(32768)
+        # CSIDL_LOCAL_APPDATA | CSIDL_FLAG_DONT_VERIFY. A test profile can legitimately
+        # select a location that Windows has not created for the process yet.
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x401c, None, 0, folder) != 0:
+            return False
+        # The process profile may have redirected environment variables. Also protect
+        # the user's expanded shell-folder location independently of that environment.
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders") as key:
+            account, kind = winreg.QueryValueEx(key, "Local AppData")
+        locations = (folder.value, os.environ.get("LOCALAPPDATA"), account)
+        if kind != winreg.REG_SZ or any(not base or not Path(base).is_absolute() for base in locations):
+            return False
+        return root.resolve() not in {(Path(base) / "CrossDeviceCollab").resolve() for base in locations}
+    except (OSError, TypeError, ValueError, RuntimeError):
+        return False
 
 
 def github_mailbox_config(config):

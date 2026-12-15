@@ -2,8 +2,8 @@
   "schema": 1,
   "product": "xdev",
   "series": "windows-pair",
-  "version": "1.1.4",
-  "release_date": "2026-12-06",
-  "runtime_sha256": "c5d26b91a7e454b1c4f55fb3e4b219a6544216376771f30aa774476ad5d84389",
+  "version": "1.1.6",
+  "release_date": "2026-12-15",
+  "runtime_sha256": "d43c63276b1f0cbdb71eee5a59ea36c474188b85d7b11e66ec47040954d484e8",
   "optional_deps_sha256": "4772c1b5c6fef343edfcab3239ce14ac0bf65d46f3e904412d78750e50e36609"
 }

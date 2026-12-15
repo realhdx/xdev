@@ -130,6 +130,24 @@ def runtime_filenames(version="1.0.0"):
         early_reviews = {"1.1.4-review.1", "1.1.4-review.2", "1.1.4-review.3"}
         if version.split("+", 1)[0] not in early_reviews:
             files.add("src/adapters/recipe_history.py")
+    if version_components(version) >= (1, 1, 5):
+        files.update({"src/adapters/recipe_recovery.py", "src/runtime/diagnostics.py"})
+        if version.split("+", 1)[0] not in {"1.1.5-review.1", "1.1.5-review.1.1"}:
+            files.update({"src/adapters/claude_profile.py", "src/adapters/catalog_evidence.py",
+                          "src/cli/passive_check.py"})
+        if version.split("+", 1)[0] not in {"1.1.5-review.1", "1.1.5-review.1.1",
+                                            "1.1.5-review.2", "1.1.5-review.2.1"}:
+            files.add("src/adapters/claude_file_hook.py")
+        # P1 wake patch: the already published 1.1.5 and its review.1-9 archives keep their inventories.
+        if not re.fullmatch(r"1\.1\.5(?:-review\.[1-9](?:\.\d+)?)?", version.split("+", 1)[0]):
+            files.update({"src/adapters/claude_hook_state.py", "src/adapters/claude_wake_waiter.py",
+                          "src/adapters/claude_engine_versions.py", "src/adapters/claude_inbound_policy.py",
+                          "src/adapters/claude_pipe_route.py",
+                          # P3: install-level reception consent, registry and ledger; the Claude enroller.
+                          "src/runtime/reception_consent.py", "src/adapters/claude_reception.py",
+                          # P4: send modes, hook diagnostics, account slots, late replies, wake source report.
+                          "src/adapters/claude_send_modes.py", "src/adapters/claude_hook_diag.py",
+                          "src/adapters/claude_slots.py", "src/runtime/late_reply.py", "src/runtime/wake_source.py"})
     return files
 
 

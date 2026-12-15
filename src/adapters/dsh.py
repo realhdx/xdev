@@ -332,10 +332,11 @@ def _exchange(binding, body, call_id, timeout=TIMEOUT):
     with messages._watch(directory / "responses") as changed:
         ready = _response(response_path, binding, call_id, body["session"], body["request_id"], deadline=deadline)
         if ready is not None and ready.get("status") != "unknown":
-            return ready
+            return {**ready, "replayed": True}
         previous_response = (local_ipc.read_response(lambda: response_path.stat().st_mtime_ns,
                              deadline=deadline, stage="dsh.response_stat") if ready is not None else None)
-        if request_path.exists():
+        reused_request = request_path.exists()
+        if reused_request:
             if _read(request_path) != wire:
                 raise ValueError("DSH bridge call ID already has another payload")
             # Re-signal the identical durable call after plugin restart/backlog.
@@ -355,13 +356,13 @@ def _exchange(binding, body, call_id, timeout=TIMEOUT):
             if ready is not None and (previous_response is None or local_ipc.read_response(
                     lambda: response_path.stat().st_mtime_ns, deadline=deadline,
                     stage="dsh.response_stat") != previous_response):
-                return ready
+                return {**ready, "replayed": True} if reused_request else ready
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not changed(remaining):
                 # A writer can settle immediately as the directory wait expires.
                 final = _response(response_path, binding, call_id, body["session"], body["request_id"], deadline=deadline)
                 if final is not None:
-                    return final
+                    return {**final, "replayed": True} if reused_request else final
                 return {"status": "unknown", "error_code": "DSH_BRIDGE_TIMEOUT"}
 
 
@@ -378,8 +379,21 @@ def _admissions(root):
         if "promotion_call_id" not in columns:
             db.execute("ALTER TABLE admissions ADD COLUMN promotion_call_id TEXT")
         if "notification_mode" not in columns:
-            db.execute("ALTER TABLE admissions ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'queue'")
+            db.execute("ALTER TABLE admissions ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'unknown'")
+        if "promoted" not in columns:
+            db.execute("ALTER TABLE admissions ADD COLUMN promoted INTEGER NOT NULL DEFAULT 0")
     return db
+
+
+def _replayed_admission(receipt, profile, request_id, notification_mode, promoted):
+    mode = "steer" if promoted else (notification_mode if notification_mode in ("steer", "queue") else "unknown")
+    out = {"ok": True, "status": "already_admitted", **receipt, "profile": profile, "request_id": request_id,
+           "delivery_mode": mode, "replayed": True, "repeat_suppressed": True,
+           **({"requires_delivery_verification": True} if mode == "unknown" else {}),
+           "admission": {"accepted": True, "replayed": True}}
+    if promoted:
+        out["promotion"] = {"status": "already_steering", "to_placement": "steering"}
+    return out
 
 
 def _unknown(receipt, **details):
@@ -446,10 +460,12 @@ def submit(root, identifier, session, steer=False, idle_only=False):
     receipt = {"client": "dsh", "session": session, "message_id": identifier,
                "notice_id": notice_id, "model_status": "unverified"}
     with closing(_admissions(root)) as db:
-        prior = db.execute("SELECT profile,request_id,admitted FROM admissions WHERE session=? AND message_id=?",
-                           (session, identifier)).fetchone()
-    if prior and prior[2] and not steer:
-        return {"ok": True, "status": "already_admitted", **receipt, "profile": prior[0], "request_id": prior[1]}
+        prior = db.execute(
+            "SELECT profile,request_id,admitted,notification_mode,promoted FROM admissions WHERE session=? AND message_id=?",
+            (session, identifier),
+        ).fetchone()
+    if prior and prior[2] and (not steer or prior[4]):
+        return _replayed_admission(receipt, prior[0], prior[1], prior[3], bool(prior[4]))
     binding = _binding(root, session, prior[0]) if prior else _binding(root, session)
     if binding is None:
         return {"ok": False, "status": "requires_activation", **receipt,
@@ -469,10 +485,15 @@ def submit(root, identifier, session, steer=False, idle_only=False):
     notice = f"[xdev external AI notice {notice_id}, from device {json.dumps(item['from'])}] " + notice_body(item, identifier, "dsh", session)
     promotion_call_id = None
     with closing(_admissions(root)) as db:
-        row = db.execute("SELECT profile,directory,request_id,call_id,admitted,promotion_call_id,notification_mode FROM admissions WHERE session=? AND message_id=?",
-                         (session, identifier)).fetchone()
+        row = db.execute(
+            "SELECT profile,directory,request_id,call_id,admitted,promotion_call_id,notification_mode,promoted "
+            "FROM admissions WHERE session=? AND message_id=?",
+            (session, identifier),
+        ).fetchone()
         if row and (row[0] != binding["profile"] or os.path.normcase(row[1]) != os.path.normcase(str(binding["directory"]))):
             return _unknown(receipt, error_code="DSH_PROFILE_CONFLICT")
+        if row and row[4] and row[7]:
+            return _replayed_admission(receipt, row[0], row[2], row[6], True)
         if row and steer:
             with db:
                 db.execute("UPDATE admissions SET promotion_call_id=COALESCE(promotion_call_id,?) WHERE session=? AND message_id=?",
@@ -480,7 +501,8 @@ def submit(root, identifier, session, steer=False, idle_only=False):
             promotion_call_id = db.execute("SELECT promotion_call_id FROM admissions WHERE session=? AND message_id=?",
                                            (session, identifier)).fetchone()[0]
         elif row and row[4]:
-            return {"ok": True, "status": "already_admitted", **receipt}
+            return _replayed_admission(receipt, row[0], row[2], row[6], bool(row[7]))
+        existing_reservation = row is not None
         if row is None:
             try:
                 checked = _check_original(root, binding, item, session, request_id)
@@ -504,8 +526,11 @@ def submit(root, identifier, session, steer=False, idle_only=False):
                 db.execute("INSERT OR IGNORE INTO admissions(session,message_id,profile,directory,request_id,call_id,notification_mode) VALUES(?,?,?,?,?,?,?)",
                            (session, identifier, binding["profile"], str(binding["directory"]), request_id, call_id,
                             "steer" if steer else "queue"))
-            row = db.execute("SELECT profile,directory,request_id,call_id,admitted,promotion_call_id,notification_mode FROM admissions WHERE session=? AND message_id=?",
-                             (session, identifier)).fetchone()
+            row = db.execute(
+                "SELECT profile,directory,request_id,call_id,admitted,promotion_call_id,notification_mode,promoted "
+                "FROM admissions WHERE session=? AND message_id=?",
+                (session, identifier),
+            ).fetchone()
             if row[0] != binding["profile"] or os.path.normcase(row[1]) != os.path.normcase(str(binding["directory"])):
                 return _unknown(receipt, error_code="DSH_PROFILE_CONFLICT")
             if steer and row[6] != "steer":
@@ -534,8 +559,15 @@ def submit(root, identifier, session, steer=False, idle_only=False):
                     db.execute("UPDATE admissions SET admitted=1 WHERE session=? AND message_id=?", (session, identifier))
         except sqlite3.Error:
             return _unknown(receipt, error_code="DSH_ACK_PERSIST_UNVERIFIED")
-        return {"ok": True, "status": "admitted", **receipt, "delivery_mode": row[6], "admission": {key: result[key] for key in
-                ("accepted", "api", "host_id", "observed_running") if key in result}}
+        replayed = existing_reservation or (result.get("replayed") is True)
+        actual_mode = (result.get("mode") if result.get("mode") in ("steer", "queue")
+                       else (row[6] if row[6] in ("steer", "queue") else "unknown"))
+        return {"ok": True, "status": "already_admitted" if replayed else "admitted", **receipt,
+                "delivery_mode": actual_mode,
+                **({"requires_delivery_verification": True} if actual_mode == "unknown" else {}),
+                **({"replayed": True, "repeat_suppressed": True} if replayed else {}),
+                "admission": {key: result[key] for key in
+                              ("accepted", "api", "host_id", "observed_running", "replayed", "mode") if key in result}}
     if result.get("submitted") is False:
         with closing(_admissions(root)) as db:
             with db:
@@ -556,15 +588,21 @@ def _promote_existing(root, binding, receipt, request_id, call_id, admitted):
         return _unknown(receipt, error_code="DSH_PROMOTION_UNVERIFIED", diagnostic_code=type(error).__name__,
                         **local_ipc.diagnostics(error, stage="dsh.promotion_response"))
     if result.get("accepted") is True and result.get("status") in {"promoted", "already_steering", "already_consumed"}:
+        steered = result["status"] in {"promoted", "already_steering"}
         try:
             with closing(_admissions(root)) as db:
                 with db:
-                    db.execute("UPDATE admissions SET admitted=1 WHERE session=? AND message_id=?",
-                               (receipt["session"], receipt["message_id"]))
+                    db.execute(
+                        "UPDATE admissions SET admitted=1,promoted=CASE WHEN ? THEN 1 ELSE promoted END "
+                        "WHERE session=? AND message_id=?",
+                        (1 if steered else 0, receipt["session"], receipt["message_id"]),
+                    )
         except sqlite3.Error:
             return _unknown(receipt, error_code="DSH_ACK_PERSIST_UNVERIFIED")
-        return {"ok": True, "status": "admitted" if result["status"] == "promoted" else "already_admitted",
-                **receipt, "promotion": {key: result[key] for key in
+        replayed = (result["status"] != "promoted") or (result.get("replayed") is True)
+        return {"ok": True, "status": "admitted" if not replayed else "already_admitted",
+                **receipt, **({"replayed": True, "repeat_suppressed": True} if replayed else {}),
+                "promotion": {key: result[key] for key in
                     ("status", "api", "item_id", "from_placement", "to_placement", "observed_running") if key in result}}
     if result.get("status") in {"requires_activation", "not_pending", "steer_unavailable"}:
         return {"ok": False, **receipt, "status": result["status"],
@@ -757,13 +795,13 @@ export async function startReceiver(ctx, config) {
   async function reply(file, req, value) { const body=JSON.stringify({profile,call_id:req.call_id,session:req.session,request_id:req.request_id,...value}); await atomic(file,{body,mac:mac(body,token)}); }
   async function notify(req, agent, state) {
     const key=req.session+'\n'+req.request_id, hash=crypto.createHash('sha256').update(req.notice).digest('hex');
-    const cached=accepted.get(key); if(cached) {if(cached.hash!==hash) throw Error('request conflict'); return cached.value;}
-    if(pending.has(key)) return pending.get(key);
+    const cached=accepted.get(key); if(cached) {if(cached.hash!==hash) throw Error('request conflict'); return {...cached.value,replayed:true};}
+    if(pending.has(key)) return pending.get(key).then(v=>v?.accepted===true?{...v,replayed:true}:v);
     const work=(async()=>{
       if(!currentOriginal(ctx,req.session,agent)) return {status:'requires_activation',submitted:false};
       const answer=await ctx.sessionController.prompt({sessionId:req.session,requestId:req.request_id,mode:req.mode,content:[{type:'text',text:req.notice}]},AbortSignal.timeout(5000));
       if(answer?.accepted!==true) return {status:'unknown',error_code:'DSH_NATIVE_ACK_UNVERIFIED'};
-      const value={status:'accepted',accepted:true,api:'sessionController.prompt',host_id:hostId,observed_running:state.running};
+      const value={status:'accepted',accepted:true,api:'sessionController.prompt',host_id:hostId,observed_running:state.running,mode:req.mode};
       accepted.set(key,{hash,value}); await atomic(ledgerFile,Object.fromEntries(accepted)); return value;
     })(); pending.set(key,work); try{return await work;}finally{pending.delete(key);}
   }

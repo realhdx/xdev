@@ -5,6 +5,7 @@ import json
 import sqlite3
 
 from src.runtime import transport
+from src.runtime.diagnostics import NOT_SUBMITTED, error_view, receipt_view
 from src.runtime.device_names import REPORT_CARRIERS, github_mailbox_config
 
 _SECTIONS = {"relay": "session_relay", "sqs": "managed_queue"}
@@ -82,7 +83,7 @@ def _claim(root, identifier, route, *, retry_same_route=False):
                 db.execute("UPDATE mail_route_claims SET receipt=NULL WHERE id=?", (identifier,))
                 return None
     if saved:
-        return {**json.loads(saved), "route_reused": True}
+        return {**receipt_view(json.loads(saved)), "route_reused": True}
     return {"ok": False, "id": identifier, "transport": carrier, "status": "submission_unconfirmed",
             "inbox_status": "unknown", "session_accepted": None, "route_reused": True,
             "next_action": "Check the existing message ID on its original route before any further action."}
@@ -130,18 +131,18 @@ def send(root, peer, identifier, routes, submit, *, reconcile=None):
             if route == "direct" and index + 1 < len(routes):
                 transport.check_direct_connection(root, peer)
             result = submit(route)
-        except NotSubmitted as exc:
+        except NotSubmitted:
             _release(root, identifier, route)
-            attempts.append({"transport": route, "status": "not_submitted", "reason": str(exc)})
+            attempts.append({"transport": route, "status": "not_submitted", "reason": NOT_SUBMITTED})
             continue
         except ValueError as exc:
             result = {"ok": False, "id": identifier, "host": peer, "transport": route,
                       "status": "route_rejected", "inbox_status": "unconfirmed", "session_accepted": None,
-                      "error_code": type(exc).__name__, "error_message": str(exc)}
-        except (OSError, RuntimeError) as exc:
+                      **error_view(exc)}
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
             result = {"ok": False, "id": identifier, "host": peer, "transport": route,
                       "status": "submission_unconfirmed", "inbox_status": "unknown", "session_accepted": None,
-                      "error_code": type(exc).__name__, "error_message": str(exc)}
+                      **error_view(exc)}
         result.setdefault("transport", route)
         result.setdefault("id", identifier)
         attempts.append({"transport": route, "status": result.get("status", "unconfirmed")})

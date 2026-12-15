@@ -63,7 +63,7 @@ def remember(root, envelope, *, delivery_report=False, automatic_report=False):
             # Preview.3 included the optional carrier report in the letter identity.
             old_wire = _json({**canonical, "delivery_report_requested": True}).encode("utf-8")
             if previous != hashlib.sha256(old_wire).hexdigest():
-                raise messages.conflicting_letter_id(envelope["id"], "This outgoing message ID already identifies a different letter")
+                raise messages.conflicting_letter_id(envelope["id"], "outgoing")
             db.execute("UPDATE sent SET digest=? WHERE id=?", (checksum, envelope["id"]))
         db.execute("""CREATE TABLE IF NOT EXISTS report_requests (
                       id TEXT PRIMARY KEY, peer TEXT NOT NULL, author TEXT NOT NULL, report TEXT)""")
@@ -87,8 +87,15 @@ def remember(root, envelope, *, delivery_report=False, automatic_report=False):
 
 def status(root, identifier, actor, *, as_device=False):
     unavailable = {"ok": False, "id": identifier, "status": "no_matching_report_request"}
+    if not actor and not as_device:
+        # P1 (5b): say which flags identify the sender instead of a bare miss.
+        return {**unavailable, "error_code": "SENDER_IDENTITY_REQUIRED",
+                "missing": ["--as-client", "--as-session"],
+                "next_action": ("Identify the chat that sent this letter: add --as-client CLIENT --as-session SESSION "
+                                "(and --as-profile DIR for a non-default Claude or Codex profile), or --as-device for a "
+                                "letter sent as the device.")}
     path = root / "state" / "sent-mail.sqlite3"
-    if not path.is_file() or (not actor and not as_device):
+    if not path.is_file():
         return unavailable
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='report_requests'").fetchone():

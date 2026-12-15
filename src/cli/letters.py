@@ -4,12 +4,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from copy import copy
 import sys
+import sqlite3
 
 from src.adapters import sessions
 from src.adapters.delivery_contract import select_delivery
 from src.runtime import mail_contact, messages, outbox, transport
 from src.runtime.correspondence import address_key, normalize_group, stable_id, batch_state, device_key, plan_group
 from src.runtime.delivery_status import summarize
+from src.runtime.diagnostics import LocalArgument, LocalArgumentError, error_view, receipt_view
 from src.runtime.letter_attachment import make_attachment
 from src.runtime.subjects import normalize_subject, preview_subject
 
@@ -29,8 +31,16 @@ def _source(root, identifier, actor):
 
 
 def read_body_file(path, *, newline=None):
-    with path.open(encoding="utf-8-sig", newline=newline) as stream:
-        return stream.read(65537)
+    try:
+        with path.open(encoding="utf-8-sig", newline=newline) as stream:
+            return stream.read(65537)
+    except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError) as exc:
+        raise LocalArgumentError(LocalArgument.BODY_FILE) from exc
+    except PermissionError as exc:
+        # Windows reports opening a folder as access denied; other denials keep their own message.
+        if path.is_dir():
+            raise LocalArgumentError(LocalArgument.BODY_FILE) from exc
+        raise
 
 
 def _body(args, forward):
@@ -42,8 +52,10 @@ def _body(args, forward):
         body = args.text
     if body is None and forward:
         body = "转寄原信。"
-    if not isinstance(body, str) or not body.strip() or len(body) > 65536:
-        raise ValueError("Supply a message body of 1 through 65536 characters")
+    if isinstance(body, str) and len(body) > 65536:
+        raise LocalArgumentError(LocalArgument.TEXT_LIMIT)
+    if not isinstance(body, str) or not body.strip():
+        raise LocalArgumentError(LocalArgument.BODY_EMPTY)
     return body
 
 
@@ -158,7 +170,13 @@ def deliver(root, args):
     if args.subject is None and source:
         base = attachment["original"] if choice == "original-author" and attachment else source
         args.subject = base.get("subject") or preview_subject(base.get("text") or source["text"])
-    args.subject = normalize_subject(args.subject) if args.subject is not None else preview_subject(args.text)
+    if args.subject is not None:
+        try:
+            args.subject = normalize_subject(args.subject)
+        except ValueError as exc:
+            raise LocalArgumentError(LocalArgument.SUBJECT) from exc
+    else:
+        args.subject = preview_subject(args.text)
     endpoints = []
     if redirect:
         endpoints = _audience(source, choice, actor, root)
@@ -244,10 +262,13 @@ def deliver(root, args):
         if len(targets) > 1:
             single.id = stable_id("copy", author_key, args.id, key)
         # Check every address and mode before any group member is notified.
-        mode = select_delivery(sessions.descriptor(single.client), single.steer, single.queue, single.idle_only)
+        from src.adapters import claude_send_modes  # P4 (1): checked as sent; _send maps and reports it
+        m_steer, m_queue, m_idle, _ = claude_send_modes.map_flags(single.client, single.steer, single.queue,
+                                                                  single.idle_only)
+        mode = select_delivery(sessions.descriptor(single.client), m_steer, m_queue, m_idle)
         issue = None
         try:
-            sessions.validate(single.client, single.session, single.steer, single.idle_only, single.codex_home, single.claude_home)
+            sessions.validate(single.client, single.session, m_steer, m_idle, single.codex_home, single.claude_home)
         except ValueError:
             if len(targets) == 1:
                 raise
@@ -264,10 +285,11 @@ def deliver(root, args):
                 selected = mail_routes.candidates(root, single.to, args.transport, delivery_report=True)
                 if single.to == origin or not all(carrier in REPORT_CARRIERS for carrier in selected):
                     raise ValueError("A delivery report requires a paired report carrier for every selected recipient")
-            except ValueError as exc:
+            except ValueError:
                 if len(targets) == 1:
                     raise
-                issue = ("report_route_unavailable", "DELIVERY_REPORT_ROUTE_UNAVAILABLE", str(exc))
+                issue = ("report_route_unavailable", "DELIVERY_REPORT_ROUTE_UNAVAILABLE",
+                         "A delivery report requires an available report carrier for this recipient.")
         if issue:
             status, code, reason = issue
             item = {"ok": False, "id": single.id, "host": single.to, "client": single.client,
@@ -290,11 +312,11 @@ def deliver(root, args):
     def send_one(single):
         try:
             return _send(root, single, attachment=attachment, group=group, linked_to=link)
-        except (OSError, RuntimeError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             if len(deliveries) == 1:
                 raise
-            return {"ok": False, "id": single.id, "host": single.to, "client": single.client, "session": single.session,
-                    "status": "delivery_error", "error_message": str(exc)}
+            return {"id": single.id, "host": single.to, "client": single.client, "session": single.session,
+                    "status": "delivery_error", **error_view(exc)}
 
     if len(deliveries) == 1:
         return send_one(deliveries[0])
@@ -308,17 +330,30 @@ def deliver(root, args):
 
     def submit(single):
         if single.id in done:
-            saved = done[single.id]
+            saved = receipt_view(done[single.id])
             dispatch = mail_contact.dispatch(root, single.id, actor)
             if dispatch and dispatch.get("recipient"):
                 from src.cli import contact
                 target = dispatch["recipient"]
                 observed = None
-                if transport.directory(root).same(target["device"], origin):
-                    observed = contact.remote_or_local(root, "local", {"op": "status", "id": single.id,
-                                                       "actor": actor, "target": target})
+                # R06 (AG-05 5C, V10): the replayed copy is judged like msg status of the same ID: the same
+                # placement query and wake-report merge, on this device or a synchronous route of the original
+                # letter (read-only, never a resend); the observation and its time feed the copy's wake verdict.
+                carrier = ("local" if transport.directory(root).same(target["device"], origin)
+                           else saved.get("transport") if saved.get("transport") in ("ssh", "direct") else None)
+                if carrier:
+                    try:
+                        observed, _ = contact.status_checks(
+                            root, carrier, {"op": "status", "id": single.id, "actor": mail_contact.identity(root, actor),
+                                            "target": target}, automatic=False)
+                    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                        observed = None
                 latest, _ = contact.delivery_view(root, single.id, actor, target, dispatch["submission"],
                                                   outbox.status(root, single.id, actor), observed)
+                if observed is not None:
+                    saved = {**saved, "recipient_observation": observed, "queried_at": mail_contact.now()}
+                if not saved.get("native_attempt") and isinstance(dispatch["submission"].get("native_attempt"), dict):
+                    saved = {**saved, "native_attempt": dispatch["submission"]["native_attempt"]}
                 if latest["state"] in {"read", "replied", "withdrawn"}:
                     saved = {**saved, "submission_status": saved.get("submission_status", saved.get("status")),
                              "status": latest["state"]}

@@ -1,5 +1,6 @@
 """Exercise mail tool argument boundaries without opening a body file or delivering mail."""
 
+import argparse
 import asyncio
 import io
 import json
@@ -10,6 +11,13 @@ from unittest.mock import Mock, patch
 
 from src.adapters import dsh_host_tool, inprocess_cli, mcp_stdio, official_channel
 from src.cli import letters, main
+
+
+def option_help(parser, action, option):
+    """The help string of one option of msg ACTION, read from the parser that renders it."""
+    for name in ("msg", action):
+        parser = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction)).choices[name]
+    return next(a.help for a in parser._actions if option in a.option_strings)
 
 
 class MailBodyScope(unittest.TestCase):
@@ -151,9 +159,13 @@ class MailBodyScope(unittest.TestCase):
 
     def test_help_matches_each_caller_and_cli_input_stays_available(self):
         cli = main._parser(parser_class=inprocess_cli.QuietArgumentParser)
+        tool = main._parser(parser_class=inprocess_cli.QuietArgumentParser, local_mail_input=False)
         for action in ("send", "forward", "reply"):
             initial = ["msg", action] + ([] if action == "send" else ["original-fixture-id"])
             self.assertEqual(cli.parse_args(initial + ["--text-file", "fixture-name"]).text_file, Path("fixture-name"))
+            # A shell caller of --text is pointed to --text-file; the tool help keeps naming only --text.
+            self.assertIn("--text-file", option_help(cli, action, "--text"))
+            self.assertNotIn("--text-file", option_help(tool, action, "--text"))
             self.assertIn("--text-file", inprocess_cli.help_text("msg", action, local_mail_input=True))
             tool_help = inprocess_cli.help_text("msg", action)
             self.assertIn("--text", tool_help)

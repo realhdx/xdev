@@ -1,7 +1,9 @@
 """Cross-route outcomes for an individual letter and distinct copies in a discussion."""
 
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -53,6 +55,22 @@ class DeliveryStatusTests(unittest.TestCase):
         accepted = summarize(submitted, report={**report, "session_status": "admitted", "placement": "current_turn"})
         self.assertEqual(accepted["state"], "accepted")
         self.assertNotEqual(accepted["retry"], "retry_same_id")
+
+    def test_a_queued_notice_is_not_reported_as_a_completed_wake(self):
+        # E: the host keeps the notice for a later turn, and that turn has not been observed.
+        def outcome(state, session_status):
+            result = {"id": LETTER, "ok": True, "status": "delivered", "inbox_status": "received",
+                      "session_status": session_status, "recipient_identity": TARGET,
+                      "delivery": {"state": state, "retry": "check_same_id", "evidence": []}}
+            contact.guide(result, SimpleNamespace())
+            return result["recipient_wake_outcome"]
+
+        self.assertEqual(outcome("queued", "queued"),
+                         {"woken": "unconfirmed", "retry": "none", "reason": "queued_next_turn"})
+        # R06 (F5): "admitted" without the receiver's accepted attempt and its observed time is not a wake
+        # (this result carries no native_attempt); it was woken=true before R06.
+        self.assertEqual(outcome("accepted", "admitted"),
+                         {"woken": "unconfirmed", "retry": "none", "reason": "admission_time_unreported"})
 
     def test_only_definitively_unsent_letter_is_safe_to_submit_again(self):
         uncertain = {"id": LETTER, "ok": False, "status": "submission_unconfirmed",
@@ -109,6 +127,12 @@ ATTEMPT = {"transport": "direct", "client": "claude", "delivery_mode": "send_now
            "status": "requires_activation", "error_code": "CLAUDE_REQUIRES_ACTIVATION",
            "diagnostic_code": "no_live_registration", "outcome": "refused_before_write", "observed_at": SENT}
 TARGET = {"device": "desk", "client": "claude", "session": "11111111-1111-4111-8111-111111111111"}
+# R06 (D124 item 5): a Claude chat this letter has not reached (here no live registration) is no longer left with the
+# generic next step alone; the status names the workable alternatives (file hook, wait hook, the chat's own inbox
+# command, keep checking the same ID). Before R06 these cases expected contact.PENDING_WAKE_NEXT exactly.
+from src.adapters import claude_hook_state  # noqa: E402
+CLAUDE_PENDING_NEXT = contact.PENDING_WAKE_NEXT + " " + claude_hook_state.claude_alternatives(
+    TARGET["session"], LETTER, status_args=["msg", "status", LETTER])[1]
 
 
 def pending(**fields):
@@ -187,7 +211,7 @@ class PendingWakeFollowUpTests(unittest.TestCase):
     def test_inbox_route_retry_and_latest_check_are_listed_side_by_side_with_times(self):
         with patch.object(mail_contact, "now", return_value=later(1)):
             guidance = self.guide(pending())
-        self.assertEqual(guidance["next"], contact.PENDING_WAKE_NEXT)
+        self.assertEqual(guidance["next"], CLAUDE_PENDING_NEXT)
         self.assertEqual(guidance["reason"], "requires_activation")
         self.assertEqual(guidance["inbox"], {"status": "received", "received_at": RECEIVED, "source": "send_result"})
         self.assertEqual(guidance["native_route"], {key: ATTEMPT[key] for key in (
@@ -206,7 +230,7 @@ class PendingWakeFollowUpTests(unittest.TestCase):
                          (True, SENT, later(24), "window_ended", later(25)))
         self.assertEqual(guidance["last_check"], {"kind": "recipient_mailbox", "at": later(25), "result": "unconfirmed",
                                                   "status": "unconfirmed"})
-        self.assertEqual(guidance["next"], contact.PENDING_WAKE_NEXT)
+        self.assertEqual(guidance["next"], CLAUDE_PENDING_NEXT)
         text = json.dumps(guidance).lower()
         for wording in ("retrying", "is running", "scheduled an automatic", "will wake"):
             self.assertNotIn(wording, text)
@@ -253,7 +277,7 @@ class PendingWakeFollowUpTests(unittest.TestCase):
         guidance = self.guide(pending(preflight={"declaration": declared}))
         self.assertEqual(guidance["declaration"], {key: declared[key] for key in
                                                    ("state", "reason", "observed_at", "expires_at", "source")})
-        self.assertEqual(guidance["next"], contact.PENDING_WAKE_NEXT +
+        self.assertEqual(guidance["next"], CLAUDE_PENDING_NEXT +
                          f" The addressed chat declared itself quota_limited until {later(6)}.")
         self.assertEqual(self.guide(pending(recipient_declaration=declared))["declaration"]["state"], "quota_limited")
         for variant in ({"expired": True}, {"expired": None}, {"state": "available"}, {"state": "unknown"},
@@ -261,7 +285,7 @@ class PendingWakeFollowUpTests(unittest.TestCase):
             with self.subTest(variant=variant):
                 guidance = self.guide(pending(preflight={"declaration": {**declared, **variant}}))
                 self.assertNotIn("declaration", guidance)
-                self.assertEqual(guidance["next"], contact.PENDING_WAKE_NEXT)
+                self.assertEqual(guidance["next"], CLAUDE_PENDING_NEXT)
 
     def test_a_declaration_explains_nothing_once_its_end_time_has_passed(self):
         # "expired" was computed when the snapshot was taken; the end time is compared with this result's time.
@@ -274,12 +298,12 @@ class PendingWakeFollowUpTests(unittest.TestCase):
                     guidance = self.guide(pending(**fields))
                     self.assertEqual("declaration" in guidance, shown)
                     if not shown:
-                        self.assertEqual(guidance["next"], contact.PENDING_WAKE_NEXT)
+                        self.assertEqual(guidance["next"], CLAUDE_PENDING_NEXT)
         # A replayed group copy: the send-time preflight is history and explains nothing by itself.
         with patch.object(mail_contact, "now", return_value=later(1)):
             replayed = self.guide(pending(preflight={"declaration": snapshot}, previously_accepted=True))
             self.assertNotIn("declaration", replayed)
-            self.assertEqual(replayed["next"], contact.PENDING_WAKE_NEXT)
+            self.assertEqual(replayed["next"], CLAUDE_PENDING_NEXT)
             current = {**snapshot, "state": "maintenance", "observed_at": later(1), "expires_at": later(2)}
             replayed = self.guide(pending(preflight={"declaration": snapshot}, previously_accepted=True,
                                           recipient_declaration=current))
@@ -291,7 +315,7 @@ class PendingWakeFollowUpTests(unittest.TestCase):
             silent.pop(name)
         guidance = self.guide(pending(native_attempt=silent, session_status="unknown", wake_recovery=None,
                                       preflight={"host_state": "unknown"}))
-        self.assertEqual(guidance["next"], contact.PENDING_WAKE_NEXT)
+        self.assertEqual(guidance["next"], CLAUDE_PENDING_NEXT)
         self.assertEqual(guidance["native_route"]["outcome"], "unconfirmed")
         self.assertEqual(guidance["last_check"]["result"], "unconfirmed")
         self.assertNotIn("reason", guidance)
@@ -705,3 +729,60 @@ class DeliveryThroughCliTests(unittest.TestCase):
         self.assertEqual(result["sender_adapter_modes"]["client"], "claude-channel")
         self.assertEqual(result["preflight"]["probed_client"], "claude")
         self.assertEqual(result["preflight"]["selected_adapter_readiness"], "unverified")
+
+
+class GuidedKeyOrderTests(unittest.TestCase):
+    """Plan B: the wake verdict and follow-up come right after ok and id; no key or value changes."""
+
+    LEAD = ["ok", "id", "recipient_wake_outcome", "follow_up"]
+
+    def test_reordering_keeps_every_key_and_value(self):
+        from src.cli import main
+        single = pending(queried_at=later(1))
+        contact.guide(single, SimpleNamespace())
+        group = {"ok": True, "status": "group_submitted", "id": "group-letter",
+                 "deliveries": [deepcopy(single), {"ok": True, "id": "copy-without-guidance", "status": "received"}]}
+        for result in (single, group):
+            with self.subTest(result=result["id"]):
+                ordered = main._guided_order(deepcopy(result))
+                self.assertEqual(ordered, result)
+                self.assertEqual(json.loads(json.dumps(ordered)), result)
+        self.assertEqual(list(main._guided_order(deepcopy(single)))[:4], self.LEAD)
+
+    def test_cli_and_mcp_send_and_status_lead_with_the_wake_verdict(self):
+        from src.cli import main
+        from src.runtime import wake_worker
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(wake_worker.wait_async_launches)
+        (root / "config.json").write_text(json.dumps({"device": "station"}), encoding="utf-8")
+        sender = "session-00000000-0000-4000-8000-000000000001"
+        recipient = "session-00000000-0000-4000-8000-000000000002"
+        self.enterContext(patch.dict("os.environ", {"XDEV_FORBID_REAL_SCHEDULER": "1", "XDEV_NO_REAL_SCHEDULER": "1"}))
+        self.enterContext(patch("src.runtime.wake_worker.ensure", return_value="running"))
+        self.enterContext(patch("subprocess.Popen", side_effect=AssertionError("No real providers")))
+        self.enterContext(patch.object(main.transport, "home", return_value=root))
+        self.enterContext(patch("src.adapters.sessions.discover", return_value={"status": "not_available"}))
+        self.enterContext(patch("src.adapters.sessions.notify", return_value={
+            "ok": False, "status": "requires_receiver_binding", "error_code": "SESSION_RECEIVER_NOT_REGISTERED"}))
+
+        def mcp(*args):
+            with caller_context.bind_dsh(sender):
+                return inprocess_cli.invoke(["msg", *args], root=root)
+
+        def cli(*args):
+            # The printed JSON line, as a shell caller receives it.
+            stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+            with caller_context.bind_dsh(sender), redirect_stdout(stream):
+                main.main(["msg", *args])
+                stream.flush()
+                return json.loads(stream.buffer.getvalue().decode("utf-8"))
+
+        for name, call in (("mcp", mcp), ("cli", cli)):
+            letter = "order-" + name
+            sent = call("send", "--to", "station", "--client", "dsh", "--session", recipient,
+                        "--id", letter, "--text", "Please check.")
+            status = call("status", letter)
+            for label, result in (("send", sent), ("status", status)):
+                with self.subTest(caller=name, action=label):
+                    self.assertEqual(result["delivery"]["state"], "pending_wake", result)
+                    self.assertEqual(list(result)[:4], self.LEAD)

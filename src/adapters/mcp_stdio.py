@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from src.adapters import inprocess_cli
+from src.runtime.diagnostics import error_view
 
 
 def _ensure_programdata():
@@ -37,9 +38,11 @@ async def _dispatch(args, timeout):
     except TimeoutError:
         # A running thread cannot safely be killed. Preserve the unknown outcome;
         # caller must inspect the original message/job/file before another write.
-        return {"ok": False, "outcome": "unknown", "error_code": "MCP_OPERATION_TIMEOUT",
-                "error_message": "Operation may still finish; inspect its original ID or target before retrying.",
-                "_mcp_runtime": inprocess_cli.runtime_metadata()}
+        result = {"ok": False, "outcome": "unknown", "error_code": "MCP_OPERATION_TIMEOUT",
+                  "error_message": "Operation may still finish; inspect its original ID or target before retrying."}
+    except Exception as exc:  # The SDK otherwise puts the worker's exception text in its public tool response.
+        result = error_view(exc)
+    return inprocess_cli.with_runtime(result, inprocess_cli.runtime_metadata())
 
 
 def _tool_result(result):
@@ -143,7 +146,7 @@ def run():
             if caller["status"] == "ready" and caller["client"] == "codex":
                 from src.cli.main import _register_caller
                 from src.runtime import transport
-                registration = await asyncio.to_thread(_register_caller, transport.home(), allow_cli_env=False)
+                registration = await asyncio.to_thread(_register_caller, transport.home())
             result = await _dispatch(argv, 625)
             if registration is not None:
                 result["native_receiver"] = registration

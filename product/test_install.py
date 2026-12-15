@@ -59,17 +59,44 @@ class KitFixture:
         return package
 
 class ProductInstallTests(KitFixture, unittest.TestCase):
+    def test_rehearsal_root_in_isolated_profile_protects_both_default_locations(self):
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders") as key:
+            account, _ = winreg.QueryValueEx(key, "Local AppData")
+        test_local = self.base / "local"
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(test_local), "USERPROFILE": str(self.base / "profile")}):
+            self.assertTrue(NAMES.nondefault_windows_root(self.root))
+            self.assertFalse(NAMES.nondefault_windows_root(test_local / "CrossDeviceCollab"))
+            self.assertFalse(NAMES.nondefault_windows_root(Path(account) / "CrossDeviceCollab"))
+
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="xdev-product-fixture-")))
         self.root = self.base / "安装 space"
 
-    def run_cli(self, package, *args, ok=True):
+    def run_cli(self, package, *args, ok=True, env=None):
         result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(package / "install.py"),
-                                 "--root", str(self.root), *args], capture_output=True, encoding="utf-8", timeout=30)
+                                 "--root", str(self.root), *args], capture_output=True, encoding="utf-8", timeout=60,
+                                env=env)
         data = json.loads(result.stdout)
         self.assertEqual(data["ok"], ok, data)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
         return data
+
+    def test_explicit_rehearsal_marks_only_its_own_nondefault_install(self):
+        kit = self.kit("1.0.0")
+        marker = self.root / "state/product/wake-rehearsal.json"
+        self.run_cli(kit, "install", "--cli-only")
+        self.assertFalse(marker.exists())
+        self.run_cli(kit, "upgrade", "--cli-only", "--rehearsal")
+        declared = marker.read_bytes()
+        self.assertEqual(json.loads(declared), {"schema": 1, "root": os.path.normcase(str(self.root.resolve()))})
+        self.run_cli(kit, "upgrade", "--cli-only")
+        self.assertEqual(marker.read_bytes(), declared)
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.base)}):
+            self.root = self.base / "CrossDeviceCollab"
+            response = self.run_cli(kit, "install", "--cli-only", "--rehearsal", ok=False)
+            self.assertIn("non-default", response["error"])
+            self.assertFalse(self.root.exists())
 
     def test_sidecar_launcher_follows_upgrade_and_rollback_with_same_scope(self):
         first, second = self.kit("1.0.0"), self.kit("1.0.1")
@@ -349,6 +376,94 @@ class ProductInstallTests(KitFixture, unittest.TestCase):
         (self.root / "unrelated.txt").write_bytes(b"alone")
         self.run_cli(first, "install", "--device", "desktop", "--cli-only", ok=False)
         self.assertEqual([p.name for p in self.root.iterdir()], ["unrelated.txt"])
+
+    # ---------------------------------------------------------------- P3: install-level reception consent
+    def real_kit(self, version):
+        """A kit whose runtime carries the real source files (the reception step runs that release's own code)."""
+        package = self.base / ("kit-" + version)
+        source = self.base / ("src-" + version)
+        identity = {"product": "xdev", "series": "windows-pair", "version": version}
+        for name in verify.runtime_filenames(version):
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(SOURCE / name, path)
+        (source / "src/product.json").write_bytes(DEPLOY.canonical_json(identity))
+        filenames = verify.package_filenames(version)
+        for name in filenames:
+            path = package / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"")
+        for name in ("install.py", "migrate.py", "verify.py"):
+            shutil.copyfile(SOURCE / "product" / name, package / name)
+        for name in ("deploy.py", "optional.py"):
+            shutil.copyfile(SOURCE / "deploy" / name, package / "deploy" / name)
+        runtime = DEPLOY.build(source, package / "runtime.zip")["release"]
+        dependencies = DEPLOY.digest(package / verify.DEPENDENCIES)
+        (package / "release.json").write_bytes(DEPLOY.canonical_json(
+            {**identity, "schema": 1, "runtime_sha256": runtime, "optional_deps_sha256": dependencies}))
+        members = {name: {"size": (package / name).stat().st_size, "sha256": DEPLOY.digest(package / name)}
+                   for name in filenames}
+        (package / "package-manifest.json").write_bytes(DEPLOY.canonical_json({"schema": 1, "files": members}))
+        return package
+
+    @unittest.skipIf(Path(r"C:\Program Files\ClaudeCode").exists(), "an organization policy folder is present")
+    def test_reception_consent_install_upgrade_opt_out_and_rollback_restore_exactly(self):
+        old, new = self.kit("1.0.0"), self.real_kit("1.1.6")
+        profile = self.base / "profile"
+        default = profile / ".claude"
+        numeric = profile / ".rec/claude/accounts/10001/config"
+        named = profile / ".rec/claude/accounts/org-demo/config"
+        for home in (default, numeric, named):
+            home.mkdir(parents=True)
+        (default / "settings.json").write_bytes(b'{\r\n  "model": "m",\r\n  "env": {\r\n    "K": "v"\r\n  }\r\n}\r\n')
+        (named / "settings.json").write_bytes(b'{"crossSessionInbound": "hold"}')
+        homes = (default, numeric, named)
+
+        def snapshot():
+            return {str(h): (h / "settings.json").read_bytes() if (h / "settings.json").exists() else None for h in homes}
+
+        env = {**os.environ, "USERPROFILE": str(profile), "HOME": str(profile)}
+        before = snapshot()
+        self.assertNotIn("reception", self.run_cli(old, "install", "--cli-only", env=env))  # 1.0.0 has none
+        skipped = self.run_cli(new, "upgrade", "--cli-only", env=env)  # an explicit non-standard root: off by default
+        self.assertEqual((skipped["reception"]["state"], skipped["reception"]["reason"]), ("skipped", "nonstandard_root"))
+        self.assertIn("--reception-setup", skipped["user_notice"]["zh"])
+        self.assertEqual(snapshot(), before)
+
+        done = self.run_cli(new, "upgrade", "--cli-only", "--reception-setup", env=env)
+        setup = done["reception"]
+        self.assertEqual((setup["consent"], setup["action"], setup["counts"]["enrolled"]), ("granted", "setup", 3))
+        for text in (str(default), str(numeric), str(named), "--no-reception-setup", "rollback", "固定格式便条"):
+            self.assertIn(text, done["user_notice"]["zh"])
+        self.assertIn("fixed note", done["user_notice"]["en"])
+        record = json.loads((self.root / "state/reception/consent.json").read_bytes())
+        self.assertEqual((record["state"], record["scope"], record["product_version"]), ("granted", "reception", "1.1.6"))
+        for home in homes:
+            data = json.loads((home / "settings.json").read_text(encoding="utf-8-sig"))
+            self.assertIn(str(self.root), data["hooks"]["CwdChanged"][0]["hooks"][0]["args"])
+            self.assertNotIn("matcher", json.dumps(data))
+        self.assertEqual(json.loads((named / "settings.json").read_bytes())["crossSessionInbound"], "hold")
+        enrolled = snapshot()
+
+        again = self.run_cli(new, "upgrade", "--cli-only", "--reception-setup", env=env)["reception"]
+        self.assertEqual((again["counts"]["unchanged"], again["counts"]["enrolled"]), (3, 0))
+        self.assertEqual(snapshot(), enrolled)
+        status = self.run_cli(new, "status", env=env)["reception"]
+        self.assertEqual((status["consent"], status["open_entries"]), ("granted", 3))
+
+        back = self.run_cli(new, "rollback", "--version", "1.0.0", env=env)
+        self.assertEqual(back["active_product"]["version"], "1.0.0")
+        self.assertEqual({h["status"] for h in back["reception"]["restored"]["undone"]["homes"]}, {"restored_exact"})
+        self.assertIsNone(back["reception"]["setup"])
+        self.assertEqual(snapshot(), before)  # 1.0.0 sees the clients as they were
+
+        forward = self.run_cli(new, "rollback", "--version", "1.1.6", env=env)["reception"]
+        self.assertEqual(forward["setup"]["counts"]["enrolled"], 3)  # the recorded consent still covers it
+        declined = self.run_cli(new, "upgrade", "--cli-only", "--no-reception-setup", env=env)
+        self.assertEqual(declined["reception"]["consent"], "declined")
+        self.assertEqual({h["status"] for h in declined["reception"]["undone"]["homes"]}, {"restored_exact"})
+        self.assertEqual(snapshot(), before)
+        self.assertIn("--reception-setup", declined["user_notice"]["zh"])
 
 
 if __name__ == "__main__":

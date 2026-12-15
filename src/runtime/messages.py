@@ -20,6 +20,7 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
 from src.runtime import transport
+from src.runtime.diagnostics import PublicValueError
 from src.runtime.device_names import UnknownDeviceError, github_mailbox_config, valid_name
 from src.runtime.subjects import normalize_subject, preview_subject
 
@@ -32,86 +33,149 @@ def _timestamp():
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
+_SCHEMA_READY = set()
+_REQUIRED_MESSAGE_COLUMNS = frozenset({
+    "seq", "id", "sender", "recipient", "text", "reply_to", "received_at", "read_at",
+    "kind", "reply_endpoint", "recipient_endpoint", "envelope_version", "sender_endpoint",
+    "sender_identity_source", "recipient_identity", "read_by_endpoint", "letter_attachment",
+    "group_json", "subject", "withdrawn_at", "withdrawn_digest", "replacement_id",
+    "archive_digest", "archive_summary", "communication_intent",
+})
+
+
+def quote_cli_arg(value):
+    """Quote a path or argument safely across PowerShell, cmd.exe and bash."""
+    text = str(value)
+    if text and re.fullmatch(r"[A-Za-z0-9_./:\\-]+", text):
+        return text
+    if any(ch in text for ch in ("$", "`")):
+        return "'" + text.replace("'", "''") + "'"
+    return '"' + text.replace('"', '\\"') + '"'
+
+
+def _register_db_functions(db, root):
+    db.row_factory = sqlite3.Row
+    db.create_function("xdev_profile_key", 1, profile_key, deterministic=True)
+    db.create_function("xdev_same_device", 2, transport.directory(root).same, deterministic=True)
+
+
+def _schema_cache_key(db_path):
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    if st.st_size <= 0:
+        return None
+    return (os.path.normcase(str(db_path.resolve())), st.st_ctime_ns)
+
+
+def _schema_is_current(db):
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"messages", "message_routes", "group_memberships"} <= tables:
+        return False
+    columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+    return _REQUIRED_MESSAGE_COLUMNS <= columns
+
+
 @contextmanager
-def _database(root):
+def _database(root, *, write=True, timeout=None):
     directory = root / "state"
+    db_path = directory / "messages.sqlite3"
+    cache_key = _schema_cache_key(db_path)
+    if not write and cache_key is not None:
+        ro_db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0 if timeout is None else timeout)
+        try:
+            _register_db_functions(ro_db, root)
+            if cache_key in _SCHEMA_READY or _schema_is_current(ro_db):
+                _SCHEMA_READY.add(cache_key)
+                yield ro_db
+                return
+        finally:
+            ro_db.close()
+
     directory.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(directory / "messages.sqlite3", timeout=10)) as db:
-        db.row_factory = sqlite3.Row
-        db.create_function("xdev_profile_key", 1, profile_key, deterministic=True)
-        db.create_function("xdev_same_device", 2, transport.directory(root).same, deterministic=True)
-        # Serialize only schema installation/migration, including two first-time callers.
-        # Historical envelopes remain immutable; later explicit route bindings live apart.
-        db.execute("BEGIN IMMEDIATE")
-        with db:
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS messages (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    id TEXT NOT NULL UNIQUE,
-                    sender TEXT NOT NULL,
-                    recipient TEXT NOT NULL,
-                    text TEXT NOT NULL,
-                    reply_to TEXT,
-                    received_at TEXT NOT NULL,
-                    read_at TEXT,
-                    kind TEXT NOT NULL DEFAULT 'message',
+    with closing(sqlite3.connect(db_path, timeout=10 if timeout is None else timeout)) as db:
+        _register_db_functions(db, root)
+        if cache_key is None or cache_key not in _SCHEMA_READY:
+            # Serialize only schema installation/migration, including two first-time callers.
+            # Historical envelopes remain immutable; later explicit route bindings live apart.
+            db.execute("BEGIN IMMEDIATE")
+            with db:
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS messages (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        id TEXT NOT NULL UNIQUE,
+                        sender TEXT NOT NULL,
+                        recipient TEXT NOT NULL,
+                        text TEXT NOT NULL,
+                        reply_to TEXT,
+                        received_at TEXT NOT NULL,
+                        read_at TEXT,
+                        kind TEXT NOT NULL DEFAULT 'message',
+                        reply_endpoint TEXT,
+                        recipient_endpoint TEXT,
+                        envelope_version INTEGER NOT NULL DEFAULT 1,
+                        sender_endpoint TEXT,
+                        sender_identity_source TEXT NOT NULL DEFAULT 'unknown',
+                        recipient_identity TEXT,
+                        read_by_endpoint TEXT,
+                        letter_attachment TEXT,
+                        group_json TEXT,
+                        subject TEXT
+                    )"""
+                )
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
+                for name, declaration in (("reply_to", "TEXT"), ("read_at", "TEXT"),
+                                          ("kind", "TEXT NOT NULL DEFAULT 'message'"),
+                                          ("reply_endpoint", "TEXT"), ("recipient_endpoint", "TEXT"),
+                                          ("envelope_version", "INTEGER NOT NULL DEFAULT 1"),
+                                          ("sender_endpoint", "TEXT"),
+                                          ("sender_identity_source", "TEXT NOT NULL DEFAULT 'unknown'"),
+                                          ("recipient_identity", "TEXT"), ("read_by_endpoint", "TEXT"),
+                                          ("letter_attachment", "TEXT"), ("group_json", "TEXT"), ("subject", "TEXT"),
+                                          ("withdrawn_at", "TEXT"), ("withdrawn_digest", "TEXT"), ("replacement_id", "TEXT"),
+                                          ("archive_digest", "TEXT"), ("archive_summary", "TEXT"),
+                                          ("communication_intent", "TEXT")):
+                    if name not in columns:
+                        db.execute(f"ALTER TABLE messages ADD COLUMN {name} {declaration}")
+                db.execute("CREATE INDEX IF NOT EXISTS replies ON messages(reply_to, seq)")
+                # A read from an already running older version cannot undo a recall.
+                db.execute("""CREATE TRIGGER IF NOT EXISTS no_read_after_recall
+                           BEFORE UPDATE OF read_at ON messages WHEN OLD.withdrawn_at IS NOT NULL
+                           AND NEW.read_at IS NOT NULL AND OLD.read_at IS NULL
+                           BEGIN SELECT RAISE(ABORT,'This letter was recalled'); END""")
+                # A still-open client can be running the previous release against
+                # this same database. Its device-only UPDATE must not mark new chat mail read.
+                db.execute("""CREATE TRIGGER IF NOT EXISTS require_chat_reader_v2
+                    BEFORE UPDATE OF read_at ON messages
+                    WHEN OLD.envelope_version >= 2 AND OLD.read_at IS NULL AND NEW.read_at IS NOT NULL
+                     AND (OLD.recipient_identity IS NOT NULL OR OLD.recipient_endpoint IS NOT NULL)
+                     AND NEW.read_by_endpoint IS NULL
+                    BEGIN SELECT RAISE(ABORT, 'xdev chat receipt requires a current session-aware client'); END""")
+                # Same-device traffic shares one mailbox across open client versions.
+                # A v1 reply cannot establish which neighbor handled a v2 addressed letter.
+                db.execute("""CREATE TRIGGER IF NOT EXISTS require_chat_reply_v2
+                    BEFORE INSERT ON messages WHEN NEW.envelope_version < 2 AND NEW.reply_to IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM messages AS original WHERE original.id = NEW.reply_to
+                        AND original.envelope_version >= 2 AND original.recipient_identity IS NOT NULL
+                        AND original.sender = original.recipient)
+                    BEGIN SELECT RAISE(ABORT, 'xdev reply requires the addressed chat; reconnect its client'); END""")
+                db.execute("""CREATE TABLE IF NOT EXISTS message_routes (
+                    message_id TEXT PRIMARY KEY,
                     reply_endpoint TEXT,
                     recipient_endpoint TEXT,
-                    envelope_version INTEGER NOT NULL DEFAULT 1,
-                    sender_endpoint TEXT,
-                    sender_identity_source TEXT NOT NULL DEFAULT 'unknown',
-                    recipient_identity TEXT,
-                    read_by_endpoint TEXT,
-                    letter_attachment TEXT,
-                    group_json TEXT,
-                    subject TEXT
-                )"""
-            )
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
-            for name, declaration in (("kind", "TEXT NOT NULL DEFAULT 'message'"),
-                                      ("reply_endpoint", "TEXT"), ("recipient_endpoint", "TEXT"),
-                                      ("envelope_version", "INTEGER NOT NULL DEFAULT 1"),
-                                      ("sender_endpoint", "TEXT"),
-                                      ("sender_identity_source", "TEXT NOT NULL DEFAULT 'unknown'"),
-                                      ("recipient_identity", "TEXT"), ("read_by_endpoint", "TEXT"),
-                                      ("letter_attachment", "TEXT"), ("group_json", "TEXT"), ("subject", "TEXT"),
-                                      ("withdrawn_at", "TEXT"), ("withdrawn_digest", "TEXT"), ("replacement_id", "TEXT"),
-                                      ("archive_digest", "TEXT"), ("archive_summary", "TEXT"),
-                                      ("communication_intent", "TEXT")):
-                if name not in columns:
-                    db.execute(f"ALTER TABLE messages ADD COLUMN {name} {declaration}")
-            db.execute("CREATE INDEX IF NOT EXISTS replies ON messages(reply_to, seq)")
-            # A read from an already running older version cannot undo a recall.
-            db.execute("""CREATE TRIGGER IF NOT EXISTS no_read_after_recall
-                       BEFORE UPDATE OF read_at ON messages WHEN OLD.withdrawn_at IS NOT NULL
-                       AND NEW.read_at IS NOT NULL AND OLD.read_at IS NULL
-                       BEGIN SELECT RAISE(ABORT,'This letter was recalled'); END""")
-            # A still-open client can be running the previous release against
-            # this same database. Its device-only UPDATE must not mark new chat mail read.
-            db.execute("""CREATE TRIGGER IF NOT EXISTS require_chat_reader_v2
-                BEFORE UPDATE OF read_at ON messages
-                WHEN OLD.envelope_version >= 2 AND OLD.read_at IS NULL AND NEW.read_at IS NOT NULL
-                 AND (OLD.recipient_identity IS NOT NULL OR OLD.recipient_endpoint IS NOT NULL)
-                 AND NEW.read_by_endpoint IS NULL
-                BEGIN SELECT RAISE(ABORT, 'xdev chat receipt requires a current session-aware client'); END""")
-            # Same-device traffic shares one mailbox across open client versions.
-            # A v1 reply cannot establish which neighbor handled a v2 addressed letter.
-            db.execute("""CREATE TRIGGER IF NOT EXISTS require_chat_reply_v2
-                BEFORE INSERT ON messages WHEN NEW.envelope_version < 2 AND NEW.reply_to IS NOT NULL
-                 AND EXISTS (SELECT 1 FROM messages AS original WHERE original.id = NEW.reply_to
-                    AND original.envelope_version >= 2 AND original.recipient_identity IS NOT NULL
-                    AND original.sender = original.recipient)
-                BEGIN SELECT RAISE(ABORT, 'xdev reply requires the addressed chat; reconnect its client'); END""")
-            db.execute("""CREATE TABLE IF NOT EXISTS message_routes (
-                message_id TEXT PRIMARY KEY,
-                reply_endpoint TEXT,
-                recipient_endpoint TEXT,
-                bound_at TEXT NOT NULL,
-                source TEXT NOT NULL
-            )""")
-            db.execute("""CREATE TABLE IF NOT EXISTS group_memberships (
-                group_id TEXT PRIMARY KEY, member_keys TEXT NOT NULL
-            )""")
+                    bound_at TEXT NOT NULL,
+                    source TEXT NOT NULL
+                )""")
+                db.execute("""CREATE TABLE IF NOT EXISTS group_memberships (
+                    group_id TEXT PRIMARY KEY, member_keys TEXT NOT NULL
+                )""")
+            new_key = _schema_cache_key(db_path)
+            if new_key is not None:
+                _SCHEMA_READY.add(new_key)
+        if not write:
+            yield db
+            return
         with db:
             yield db
 
@@ -470,11 +534,14 @@ def _message(row, root=None):
     return result
 
 
-_MESSAGE_FROM = " FROM messages m LEFT JOIN message_routes r ON r.message_id = m.id"
-_SELECT_MESSAGES = """SELECT m.*,
-    r.reply_endpoint AS bound_reply_endpoint, r.recipient_endpoint AS bound_recipient_endpoint""" + _MESSAGE_FROM
-_SELECT_NOTICES = """SELECT m.seq, m.id, m.subject, m.kind, m.reply_to, m.communication_intent, m.sender AS 'from', m.recipient AS 'to',
-    m.sender_endpoint, COALESCE(m.recipient_identity,m.recipient_endpoint,r.recipient_endpoint) AS recipient_identity,
+_BOUND_RECIP_EXPR = "(SELECT r.recipient_endpoint FROM message_routes r WHERE r.message_id = m.id)"
+_RECIP_EXPR = f"COALESCE(m.recipient_identity, m.recipient_endpoint, {_BOUND_RECIP_EXPR})"
+_MESSAGE_FROM = " FROM messages m"
+_SELECT_MESSAGES = f"""SELECT m.*,
+    (SELECT r.reply_endpoint FROM message_routes r WHERE r.message_id = m.id) AS bound_reply_endpoint,
+    {_BOUND_RECIP_EXPR} AS bound_recipient_endpoint""" + _MESSAGE_FROM
+_SELECT_NOTICES = f"""SELECT m.seq, m.id, m.subject, m.kind, m.reply_to, m.communication_intent, m.sender AS 'from', m.recipient AS 'to',
+    m.sender_endpoint, {_RECIP_EXPR} AS recipient_identity,
     m.received_at, CASE WHEN m.subject IS NULL THEN COALESCE(m.archive_summary,substr(m.text,1,128)) END AS preview,
     json_extract(CASE WHEN json_valid(m.letter_attachment) THEN m.letter_attachment END,'$.original.id') AS original_id,
     json_extract(CASE WHEN json_valid(m.group_json) THEN m.group_json END,'$.id') AS group_id""" + _MESSAGE_FROM
@@ -550,7 +617,7 @@ def resolve_reply_route(root, reply_to, *, kind="reply", recipient=None):
     """
     kind = _kind(kind)
     identifier = _string({"reply_to": reply_to}, "reply_to")
-    with _database(root) as db:
+    with _database(root, write=False) as db:
         row = _stored_message(db, identifier)
     message = _message(row, root) if row is not None else {}
     if message.get("withdrawn_at"):
@@ -650,13 +717,28 @@ def _deliver(root, payload):
         _notify(root)
     except OSError:
         result["notification"] = "unavailable"
+    if message.get("kind") == "reply":
+        # P4 (2): a reply after the sender's wait ended wakes that chat once; review.11 (I3): a duplicate of the same
+        # envelope may repair a wake the first arrival could not give (late_reply keeps it at most once).
+        from src.runtime import late_reply
+        woke = late_reply.on_arrival(root, message)
+        if woke:
+            result["late_reply_wake"] = woke
     return result
 
 
-def conflicting_letter_id(identifier, reason):
-    slot = identifier if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", identifier) else "<original-id>"
-    return ValueError(f"{reason}. Check the existing letter with msg status {slot} before changing its return "
-                      "address or sending again. Use an explicit new --id only for an intentionally separate letter.")
+class MessageIdConflict(PublicValueError):
+    public_code = "MESSAGE_ID_CONFLICT"
+
+
+def conflicting_letter_id(identifier, mismatch="content"):
+    reason = {"content": "The message ID already exists with different content",
+              "intent": "The message ID already exists with different communication intent",
+              "outgoing": "This outgoing message ID already identifies a different letter"}[mismatch]
+    slot = identifier if isinstance(identifier, str) and re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", identifier) else "<original-id>"
+    return MessageIdConflict(f"{reason}. Check the existing letter with msg status {slot} before changing its return "
+                             "address or sending again. Use an explicit new --id only for an intentionally separate letter.")
 
 
 def _check_replay(db, stored, incoming, root):
@@ -665,7 +747,7 @@ def _check_replay(db, stored, incoming, root):
     from src.runtime.correspondence import plan_group
     if (incoming["communication_intent"] is not None and stored["communication_intent"] is not None
             and stored["communication_intent"] != incoming["communication_intent"]):
-        raise conflicting_letter_id(incoming["id"], f"message id {incoming['id']} already exists with different communication intent")
+        raise conflicting_letter_id(incoming["id"], "intent")
     if stored["withdrawn_at"]:
         from src.runtime.mail_lifecycle import removed_digest
         original_subject = incoming["subject"]
@@ -673,14 +755,14 @@ def _check_replay(db, stored, incoming, root):
             # An old untitled letter may be retried with its generated headline. Verify the
             # erased original first, then let the normal subject compatibility rules below run.
             if stored["withdrawn_digest"] != removed_digest({**incoming, "subject": None}):
-                raise conflicting_letter_id(incoming["id"], f"message id {incoming['id']} already exists with different content")
+                raise conflicting_letter_id(incoming["id"])
             original_subject = None
         stored = {**dict(stored), "text": incoming["text"], "letter_attachment": incoming["letter_attachment"],
                   "subject": original_subject}
     elif "archive_digest" in stored.keys() and stored["archive_digest"]:
         from src.runtime.mail_retention import content_digest
         if content_digest(incoming["text"], incoming["letter_attachment"]) != stored["archive_digest"]:
-            raise conflicting_letter_id(incoming["id"], f"message id {incoming['id']} already exists with different content")
+            raise conflicting_letter_id(incoming["id"])
         stored = {**dict(stored), "text": incoming["text"], "letter_attachment": incoming["letter_attachment"]}
     keys = ("id", "text", "reply_to", "kind", "letter_attachment")
     def same_endpoint(a, b):
@@ -709,13 +791,155 @@ def _check_replay(db, stored, incoming, root):
                     parent = db.execute("SELECT subject, text FROM messages WHERE id = ?", (stored["reply_to"],)).fetchone()
                     if parent and incoming["subject"] == (parent["subject"] or preview_subject(parent["text"])):
                         return
-    raise conflicting_letter_id(incoming["id"], f"message id {incoming['id']} already exists with different content")
+    raise conflicting_letter_id(incoming["id"])
 
 
-def _query(root, payload, limit, *, summarize_attachments=False, notices=False, watermark=False):
+def _hidden_profile_counts_in_db(db, payload):
+    if not payload.get("exact_profiles"):
+        return {}
+    requested = normalize_participant(payload.get("recipient_endpoint"))
+    if requested is None or payload.get("id"):
+        return {}
+    from src.adapters import sessions
+    client = requested["client"]
+    aliases = [client] + [name for name, spec in sessions.ADAPTERS.items()
+                          if spec.get("physical_client") == client and name != client]
+    expr = _RECIP_EXPR
+    valid_expr = f"CASE WHEN json_valid({expr}) THEN {expr} END"
+    sess_val = requested["session"]
+    use_fast_instr = all(32 <= ord(ch) < 127 and ch not in ('"', "\\") for ch in sess_val)
+    conds = [
+        "m.read_at IS NULL",
+        "m.withdrawn_at IS NULL",
+        "m.kind != 'receipt'",
+    ]
+    vals = []
+    if use_fast_instr:
+        conds.append(f"instr({expr}, ?) > 0")
+        vals.append(sess_val)
+    conds.extend([
+        f"json_extract({valid_expr}, '$.session') = ?",
+        f"json_extract({valid_expr}, '$.client') IN ({', '.join('?' for _ in aliases)})",
+        f"xdev_same_device(json_extract({valid_expr}, '$.device'), ?)",
+    ])
+    vals.extend([sess_val, *aliases, requested["device"]])
+    reply_to = _string(payload, "reply_to", optional=True)
+    if reply_to is not None:
+        conds.append("m.reply_to = ?")
+        vals.append(reply_to)
+    rows = db.execute(
+        f"SELECT COALESCE(json_extract({valid_expr}, '$.claude_home'), json_extract({valid_expr}, '$.codex_home')) "
+        + _MESSAGE_FROM + " WHERE " + " AND ".join(conds),
+        vals,
+    ).fetchall()
+    req_raw = requested.get("claude_home") or requested.get("codex_home")
+    req_key = profile_key(req_raw) if req_raw is not None else None
+    by_hash = {}
+    unprofiled = 0
+    for (raw_prof,) in rows:
+        if raw_prof is None:
+            if req_key is not None:
+                unprofiled += 1
+        else:
+            pkey = profile_key(raw_prof)
+            if req_key is None or pkey != req_key:
+                phash = hashlib.sha256(str(pkey).encode("utf-8")).hexdigest()[:12]
+                by_hash[phash] = by_hash.get(phash, 0) + 1
+    out = {}
+    if req_key is None and by_hash:
+        out["profile_scoped_unread_count"] = sum(by_hash.values())
+        out["profile_scoped_unread_by_hash"] = dict(sorted(by_hash.items()))
+        out["hidden_mail_hint"] = (
+            "Unread messages for this chat are scoped to a profile directory. "
+            "Re-run with --as-profile <profile_dir>."
+        )
+    elif req_key is not None:
+        if unprofiled:
+            out["unprofiled_unread_count"] = unprofiled
+            out["hidden_mail_hint"] = (
+                "Unread unprofiled messages exist for this chat. "
+                "Re-run without --as-profile to view them."
+            )
+        if by_hash:
+            out["other_profile_scoped_unread_count"] = sum(by_hash.values())
+            out["profile_scoped_unread_by_hash"] = dict(sorted(by_hash.items()))
+            out.setdefault(
+                "hidden_mail_hint",
+                "Unread messages for this chat exist under another profile directory.",
+            )
+    if out:
+        digest_payload = {
+            "profile_scoped_unread_count": out.get("profile_scoped_unread_count", 0),
+            "unprofiled_unread_count": out.get("unprofiled_unread_count", 0),
+            "other_profile_scoped_unread_count": out.get("other_profile_scoped_unread_count", 0),
+            "by_hash": out.get("profile_scoped_unread_by_hash", {}),
+        }
+        out["hidden_digest"] = hashlib.sha256(
+            json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+    return out
+
+
+def has_profile_scoped_pending_mail(root, client, session):
+    """Read-only check whether any profile-pinned unread non-receipt message exists for (client, session)."""
+    path = Path(root) / "state" / "messages.sqlite3"
+    if not path.is_file():
+        return False
+    payload = {
+        "exact_profiles": True,
+        "recipient_endpoint": {"device": transport.node(root), "client": client, "session": session},
+    }
+    try:
+        with _database(root, write=False) as db:
+            info = _hidden_profile_counts_in_db(db, payload)
+        return info.get("profile_scoped_unread_count", 0) > 0
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+
+
+def _hidden_profile_summary(root, payload):
+    if not payload.get("exact_profiles") or not payload.get("recipient_endpoint") or payload.get("id"):
+        return {}
+    with _database(root, write=False) as db:
+        return _hidden_profile_counts_in_db(db, payload)
+
+
+# review.11 (N1, 25d R4): xdev's own wake notices that need no action: the recovery window of the original letter
+# ended (event "expired"), or the original was read or recalled since. Body-free machine receipts only (AD7: kind
+# receipt, xdev-wake-notice ID, no sender endpoint); a parked notice for a still-unread letter stays visible.
+_NO_ACTION_NOTICE = ("NOT (m.kind = 'receipt' AND m.sender_endpoint IS NULL AND m.id LIKE 'xdev-wake-notice-%' AND ("
+                     "json_extract(CASE WHEN json_valid(m.text) THEN m.text END, '$.event') = 'expired' OR EXISTS ("
+                     "SELECT 1 FROM messages o WHERE o.id = m.reply_to AND (o.read_at IS NOT NULL "
+                     "OR o.withdrawn_at IS NOT NULL))))")
+
+
+def machine_notices(root, original_id):
+    """msg status <original>: xdev's own wake notices about that letter (also the ones msg inbox hides)."""
+    try:
+        with _database(root, write=False) as db:
+            rows = db.execute("SELECT id, received_at, read_at, text FROM messages WHERE reply_to = ? AND "
+                              "kind = 'receipt' AND sender_endpoint IS NULL AND id LIKE 'xdev-wake-notice-%' "
+                              "ORDER BY seq LIMIT 8", (original_id,)).fetchall()
+    except (OSError, ValueError, sqlite3.Error):
+        return []
+    out = []
+    for row in rows:
+        try:
+            body = json.loads(row["text"]) if row["text"] else {}
+        except ValueError:
+            body = {}
+        body = body if isinstance(body, dict) else {}
+        out.append({"id": row["id"], "event": body.get("event"), "reason": body.get("reason"),
+                    "received_at": row["received_at"], "read_at": row["read_at"]})
+    return out
+
+
+def _query(root, payload, limit, *, summarize_attachments=False, notices=False, watermark=False, hide_notices=False):
     after = _integer(payload, "after", 0, 0, 2**63 - 1)
     conditions = ["seq > ?"]
     values = [after]
+    if hide_notices:
+        conditions.append(_NO_ACTION_NOTICE)
     if notices or watermark:
         conditions.append("m.kind != 'receipt'")
     if notices or watermark or payload.get("unread_only") or payload.get("substantive_only"):
@@ -729,7 +953,9 @@ def _query(root, payload, limit, *, summarize_attachments=False, notices=False, 
     if type(substantive) is not bool:
         raise ValueError("substantive_only must be a boolean")
     if substantive:
-        conditions.append("reply_to IS NOT NULL AND kind != 'receipt'")
+        # Match the same substantive role used by status and late-reply recovery.
+        # Ordinary/legacy messages with a parent remain visible to unfiltered queries.
+        conditions.append("reply_to IS NOT NULL AND kind = 'reply'")
     group_id = _string(payload, "group_id", optional=True)
     if group_id is not None:
         conditions.append("json_extract(CASE WHEN json_valid(m.group_json) THEN m.group_json END, '$.id') = ?")
@@ -746,18 +972,22 @@ def _query(root, payload, limit, *, summarize_attachments=False, notices=False, 
             values.append(value)
     for field, expression in (
         ("sender_endpoint", "m.sender_endpoint"),
-        ("recipient_endpoint", "COALESCE(m.recipient_identity, m.recipient_endpoint, r.recipient_endpoint)"),
+        ("recipient_endpoint", _RECIP_EXPR),
     ):
         requested = normalize_participant(payload.get(field))
         if requested is None:
             continue
-        if payload.get("exact_profiles"):
-            for key in ("codex_home", "claude_home"):
-                if key not in requested:
-                    conditions.append(f"json_extract(CASE WHEN json_valid({expression}) THEN {expression} END, '$.{key}') IS NULL")
-        # Validate known keys above and bind every value. Filter before LIMIT so
-        # a busy neighbor cannot push this chat's messages off the first page.
-        for key, value in requested.items():
+        # Validate known keys above and bind every value. Evaluate pure-C session/client
+        # predicates before JSON extraction and Python UDFs for 50k-row speed.
+        sess_sub = requested.get("session")
+        if isinstance(sess_sub, str) and all(32 <= ord(ch) < 127 and ch not in ('"', "\\") for ch in sess_sub):
+            conditions.append(f"instr({expression}, ?) > 0")
+            values.append(sess_sub)
+        ordered_items = sorted(
+            requested.items(),
+            key=lambda kv: (0 if kv[0] == "session" else 1 if kv[0] == "client" else 2),
+        )
+        for key, value in ordered_items:
             extracted = f"json_extract(CASE WHEN json_valid({expression}) THEN {expression} END, '$.{key}')"
             if key == "client":
                 # Legacy rows may have only a delivery address with a channel
@@ -776,9 +1006,14 @@ def _query(root, payload, limit, *, summarize_attachments=False, notices=False, 
             else:
                 conditions.append(f"{extracted} = ?")
                 values.append(value)
+        if payload.get("exact_profiles"):
+            for key in ("codex_home", "claude_home"):
+                if key not in requested:
+                    conditions.append(f"json_extract(CASE WHEN json_valid({expression}) THEN {expression} END, '$.{key}') IS NULL")
     where = " AND ".join(conditions)
     messages = []
-    with _database(root) as db:
+    hidden = {}
+    with _database(root, write=False) as db:
         if watermark:
             newest = db.execute("SELECT MAX(m.seq)" + _MESSAGE_FROM + f" WHERE {where}", values).fetchone()[0]
             return {"messages": [], "cursor": newest if newest is not None else after}
@@ -803,7 +1038,10 @@ def _query(root, payload, limit, *, summarize_attachments=False, notices=False, 
                 item["letter_attachment_summary"] = {"sha256": attachment["sha256"], "mode": attachment["mode"],
                                                      "scope": attachment["scope"], "original_id": attachment["original"]["id"]}
             messages.append(item)
-    return {"messages": messages, "cursor": messages[-1]["seq"] if messages else after}
+        if not notices:
+            hidden = _hidden_profile_counts_in_db(db, payload)
+    status_extra = {"status": "hidden_profile_mail"} if (not notices and not messages and hidden) else {}
+    return {**status_extra, "messages": messages, "cursor": messages[-1]["seq"] if messages else after, **hidden}
 
 
 @contextmanager
@@ -884,6 +1122,12 @@ def _timeout(payload):
     return timeout
 
 
+def _has_hidden_unread(found):
+    return any(found.get(k, 0) > 0 for k in (
+        "profile_scoped_unread_count", "unprofiled_unread_count", "other_profile_scoped_unread_count"
+    ))
+
+
 def _await_inbox(root, timeout, scan, *, on_empty=None):
     end = time.monotonic() + timeout
     if timeout == 0:
@@ -893,7 +1137,7 @@ def _await_inbox(root, timeout, scan, *, on_empty=None):
         while True:
             found = scan()
             remaining = end - time.monotonic()
-            if found["messages"] or remaining <= 0:
+            if found["messages"] or _has_hidden_unread(found) or remaining <= 0:
                 return found
             if on_empty is not None:
                 pending.enter_context(on_empty(remaining))
@@ -907,12 +1151,16 @@ def _await_inbox(root, timeout, scan, *, on_empty=None):
 
 def _wait(root, payload):
     found = _await_inbox(root, _timeout(payload), lambda: _query(root, payload, 1))
-    return {"status": "received" if found["messages"] else "timeout",
-            "message": next(iter(found["messages"]), None), "cursor": found["cursor"]}
+    hidden = {k: found[k] for k in (
+        "profile_scoped_unread_count", "profile_scoped_unread_by_hash",
+        "unprofiled_unread_count", "other_profile_scoped_unread_count", "hidden_mail_hint", "hidden_digest"
+    ) if k in found}
+    status = "received" if found["messages"] else ("hidden_profile_mail" if hidden else "timeout")
+    return {"status": status, "message": next(iter(found["messages"]), None), "cursor": found["cursor"], **hidden}
 
 
-def wait_inbox(root, payload):
-    """One local original-chat wait. Reading these summaries never acknowledges a letter."""
+def wait_inbox(root, payload, *, until_mail=False):
+    """Wait for one local chat's summaries. Only the local CLI may select an open-ended wait."""
     recipient = normalize_participant(payload.get("recipient_endpoint"))
     if recipient is None or not _same_device(recipient["device"], transport.node(root), root):
         raise ValueError("Inbox waiting requires an exact local recipient chat")
@@ -921,6 +1169,8 @@ def wait_inbox(root, payload):
         raise ValueError("Inbox wait must be within 0 to 60 seconds")
     limit = _integer(payload, "limit", 25, 1, 100)
     filters = {**payload, "recipient_endpoint": recipient, "exact_profiles": True}
+    if until_mail:
+        filters["unread_only"] = True
 
     def scan():
         if "after" not in filters:
@@ -930,8 +1180,16 @@ def wait_inbox(root, payload):
             unread = _query(root, {**filters, "unread_only": True}, limit, notices=True)
             if unread["messages"]:
                 return unread
+            hidden = _hidden_profile_summary(root, filters)
+            if hidden:
+                return {**unread, **hidden}
             filters["after"] = start
-        return _query(root, filters, limit, notices=True)
+        found_page = _query(root, filters, limit, notices=True)
+        if not found_page["messages"]:
+            hidden = _hidden_profile_summary(root, filters)
+            if hidden:
+                return {**found_page, **hidden}
+        return found_page
 
     extra = {}
 
@@ -943,8 +1201,17 @@ def wait_inbox(root, payload):
                 extra["github_poll_demand"] = signal
             yield
 
-    found = _await_inbox(root, timeout, scan, on_empty=waiting)
-    return {"ok": True, "status": "received" if found["messages"] else "timeout", **found, **extra}
+    if until_mail:
+        # Recover lost filesystem pulses by rechecking the durable inbox, without returning
+        # an empty host task or keeping a GitHub accelerated-poll demand active indefinitely.
+        while True:
+            found = _await_inbox(root, 60, scan)
+            if found["messages"] or _has_hidden_unread(found):
+                break
+    else:
+        found = _await_inbox(root, timeout, scan, on_empty=waiting)
+    status = "received" if found["messages"] else ("hidden_profile_mail" if _has_hidden_unread(found) else "timeout")
+    return {"ok": True, "status": status, **found, **extra}
 
 
 def _receipt(root, payload):
@@ -966,8 +1233,35 @@ def _receipt(root, payload):
                     "error_code": "READER_SESSION_REQUIRED", "recipient_identity": target}
         if reader is not None and (not _same_device(reader["device"], row["recipient"], root) or
                                    (target and not matches_participant(reader, target, exact=message["envelope_version"] >= 2, root=root))):
-            return {"ok": False, "status": "reader_session_conflict", "id": id_,
-                    "error_code": "READER_SESSION_MISMATCH", "recipient_identity": target}
+            mismatch = {"ok": False, "status": "reader_session_conflict", "id": id_,
+                        "error_code": "READER_SESSION_MISMATCH", "recipient_identity": target}
+            if (target and _same_device(reader["device"], row["recipient"], root)
+                    and reader.get("client") == target.get("client")
+                    and reader.get("session") == target.get("session")):
+                target_prof = target.get("claude_home") or target.get("codex_home")
+                if target_prof:
+                    q_prof = quote_cli_arg(target_prof)
+                    mismatch["error_message"] = (
+                        f"This letter is scoped to a profile directory. Re-run: "
+                        f"xdev msg read {id_} --as-client {target['client']} --as-session {target['session']} --as-profile {q_prof}"
+                    )
+                    mismatch["hint_zh"] = (
+                        f"原信限定了配置档目录，请补充 --as-profile：xdev msg read {id_} "
+                        f"--as-client {target['client']} --as-session {target['session']} --as-profile {q_prof}"
+                    )
+                else:
+                    mismatch["error_message"] = (
+                        f"This letter has no profile restriction. Omit --as-profile and run: "
+                        f"xdev msg read {id_} --as-client {target['client']} --as-session {target['session']}"
+                    )
+                    mismatch["hint_zh"] = (
+                        f"原信未限定配置档，请移除 --as-profile：xdev msg read {id_} "
+                        f"--as-client {target['client']} --as-session {target['session']}"
+                    )
+            else:
+                if target:
+                    mismatch["recipient_identity"] = {k: v for k, v in target.items() if k not in {"claude_home", "codex_home"}}
+            return mismatch
         if row["withdrawn_at"]:
             return {"ok": False, "status": "recalled", "id": id_, "withdrawn_at": row["withdrawn_at"],
                     "replacement_id": row["replacement_id"], "error_code": "MESSAGE_RECALLED"}
@@ -975,9 +1269,13 @@ def _receipt(root, payload):
         db.execute("UPDATE messages SET read_at = ?, read_by_endpoint = ? WHERE id = ? AND read_at IS NULL",
                    (_timestamp(), _participant_wire(reader), id_))
         message = _message(_stored_message(db, id_), root)
-        return {"status": "read", "id": id_, "read_at": message["read_at"],
-                "read_by_endpoint": message["read_by_endpoint"],
-                "read_scope": "session" if message["read_by_endpoint"] else "device", "message": message}
+        out = {"status": "read", "id": id_, "read_at": message["read_at"],
+               "read_by_endpoint": message["read_by_endpoint"],
+               "read_scope": "session" if message["read_by_endpoint"] else "device", "message": message}
+    if out["read_scope"] == "session":
+        from src.runtime import wake_recovery
+        wake_recovery.cancel_on_read(root, id_)
+    return out
 
 
 def _topic(device):
@@ -1160,7 +1458,12 @@ def handle(root: Path, action: str, payload: dict) -> dict:
     if action == "deliver":
         return _deliver(root, payload)
     if action == "list":
-        result = _query(root, payload, _integer(payload, "limit", 100, 1, 1000), summarize_attachments=True)
+        include = payload.get("include_notices", False)
+        if type(include) is not bool:
+            raise ValueError("include_notices must be a boolean")
+        # N1: both the default list and --unread-only hide no-action machine receipts; --include-notices shows them.
+        result = _query(root, payload, _integer(payload, "limit", 100, 1, 1000), summarize_attachments=True,
+                        hide_notices=not include)
         return _acknowledgement_hint(result, result["messages"])
     if action == "wait":
         result = _wait(root, payload)

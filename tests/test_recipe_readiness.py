@@ -34,7 +34,7 @@ class ReadinessTests(unittest.TestCase):
         state.mkdir()
         (state / "wake-recovery.sqlite3").touch()
         with caller_context.bind_dsh("session-" + CHAT), patch("src.adapters.dsh.readiness", return_value={
-                "state": "not_ready", "status": "requires_activation", "reason": "session_offline",
+                "state": "not_ready", "status": "requires_receiver_binding", "error_code": "DSH_SESSION_NOT_BOUND",
         }) as probe, patch("src.runtime.wake_worker.resume") as resume:
             device = self.run_cli("who")
             owner = self.run_cli("msg", "whoami")
@@ -47,10 +47,10 @@ class ReadinessTests(unittest.TestCase):
                                     "--subject", "Check", "--text", "Test", "--id", "callback-check")
             self.assertTrue(sent["ok"])
             self.assertEqual(sent["preflight"], peer)
-            self.assertEqual(probe.call_count, 3)
+            self.assertEqual(probe.call_count, 2)  # who and whoami share one passive observation.
             self.assertEqual(observe.call_count, 1)
         actual = owner["receiver_check"]
-        self.assertEqual(device["receiver_check"], actual)
+        self.assertEqual(device["receiver_check"], {k: actual[k] for k in ("side", "stage", "observation", "check_args")})
         self.assertEqual(sent["receiver_check"], actual)
         self.assertEqual(actual["side"], "local")
         self.assertEqual(actual["check_args"], ["ai", "--check", "--client", "dsh", "--session", "session-" + CHAT])

@@ -65,15 +65,17 @@ def _existing(connection, receipt, requested_delivery=None):
                     "admission_evidence": "native_session_prompt_accepted", "model_status": "unverified"}
         if delivery == "queue" and requested_delivery == "steer":
             return {"ok": False, "status": "promotion_required", **accepted,
+                    "replayed": True, "repeat_suppressed": True,
                     "error_code": "OPENCODE_QUEUE_PROMOTION_REQUIRED", "promotion_required": True,
                     "original_accepted": True, "original_status": "admitted",
                     "requested_delivery_mode": requested_delivery,
                     "next_action": "Promote the existing prompt with a supported native API; do not send a duplicate."}
-        return {"ok": True, "status": "already_admitted", **accepted,
+        return {"ok": True, "status": "already_admitted", **accepted, "replayed": True, "repeat_suppressed": True,
                 **({"requires_delivery_verification": True} if delivery == "unknown" else {})}
     return {"ok": False, "error_code": "OPENCODE_ADMISSION_UNVERIFIED", "outcome": "unknown",
             "error_message": "A submission has started. Check the target session for this message ID.",
-            **receipt, "delivery_mode": "unknown", "model_status": "unverified"}
+            **receipt, "delivery_mode": "unknown", "model_status": "unverified",
+            "replayed": True, "repeat_suppressed": True}
 
 
 def submit(root, identifier, session, steer, idle_only=False):
@@ -120,6 +122,9 @@ def submit(root, identifier, session, steer, idle_only=False):
 
 
 def _submit_reserved(connection, argv, receipt, delivery, observed):
+    # Already measured through the public session.active call for this original
+    # attempt. Keep only its bounded result when the subsequent prompt is uncertain.
+    receipt = {**receipt, "observed_before_submit": observed}
     try:
         process = subprocess.run(
             argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
@@ -137,6 +142,18 @@ def _submit_reserved(connection, argv, receipt, delivery, observed):
     if process.returncode or not isinstance(returned, dict) or returned.get("id") != receipt["prompt_id"]:
         return {"ok": False, "error_code": "OPENCODE_ADMISSION_UNVERIFIED",
                 "outcome": "unknown", **receipt, "delivery_mode": "unknown", "model_status": "unverified"}
+    if "delivery" in returned and returned["delivery"] != delivery:
+        try:
+            with connection:
+                connection.execute("UPDATE admissions SET admitted=1,delivery='unknown' WHERE prompt_id=?",
+                                   (receipt["prompt_id"],))
+        except sqlite3.Error:
+            return {"ok": False, "error_code": "OPENCODE_ACK_PERSIST_UNVERIFIED", "outcome": "unknown", **receipt,
+                    "delivery_mode": "unknown", "model_status": "unverified"}
+        return {"ok": False, "error_code": "OPENCODE_DELIVERY_UNVERIFIED",
+                "outcome": "unknown", **receipt, "delivery": "unknown", "delivery_mode": "unknown",
+                "reported_delivery_mode": returned["delivery"] if returned.get("delivery") in {"queue", "steer"} else "invalid",
+                "requires_delivery_verification": True, "model_status": "unverified"}
     try:
         with connection:
             connection.execute("UPDATE admissions SET admitted=1,delivery=? WHERE prompt_id=?",
@@ -146,4 +163,4 @@ def _submit_reserved(connection, argv, receipt, delivery, observed):
                 "delivery_mode": "unknown", "model_status": "unverified"}
     return {"ok": True, "status": "admitted", **receipt, "delivery": delivery,
             "delivery_mode": delivery, "admission_evidence": "native_session_prompt_accepted",
-            "model_status": "unverified", "observed_before_submit": observed}
+            "model_status": "unverified"}

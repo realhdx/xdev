@@ -4,23 +4,23 @@
 
 xdev 让指定的 AI 聊天彼此寄信、沿原信回复，也能通过同一套 CLI 和 MCP 工具操作文件、运行任务。聊天可以在同一台 Windows 设备上，也可以位于已配对的不同设备上。
 
-本手册对应 `windows-pair` 1.1.4。[客户端接入与验证](CLIENTS.md) · [本版新功能](RELEASE-NOTES.md) · [版本记录](CHANGELOG.md)
+本手册对应 `windows-pair` 1.1.6。[客户端接入与验证](CLIENTS.md) · [本版新功能](RELEASE-NOTES.md) · [版本记录](CHANGELOG.md)
 
 从[网页和 Windows 窗口](#读取网页与应用窗口)读取材料后，可以把摘录、来源和问题寄给指定聊天。随包手册还涵盖[原聊天自动寻址](../design/host-discovery.md)、[空闲唤醒](../design/paired-folder-mail.md)、[多人交接](../design/mail-lifecycle.md)和[归档恢复](../design/mail-retention.md)。WorkBuddy 插件附有[原聊天查信与回信指引](../integrations/workbuddy/skills/xdev-session-mail/SKILL.md)。
 
 选用 `direct` 时，xdev 通过已配对的 SSH 连接寄信。需要跨网暂存时，可在两端为该设备对启用端到端加密，交给自选中继保存密文。第三方 AI 应用可以登记自己的会话地址。[Windows 与 Linux 接入指南](../design/session-relay.md) · [使用 Amazon SQS 暂存密文](../design/managed-queue.md)
 
-发信前可查询指定聊天的状态与观测时间；发信后可区分入箱、排队、已读、处理及回信意向。新增未读召回、版本关联、临时附件配额与可校验的本地归档。私仓支持静默状态与撤回请求，配对目录支持按已登记的原会话唤醒。[状态与空间管理](../design/mail-lifecycle.md) · [配对目录接入](../design/paired-folder-mail.md)
+发信前可查询指定聊天的状态与观测时间；发信后可区分入箱、排队、已读、处理及回信意向。支持未读召回、版本关联、临时附件配额与可校验的本地归档。私仓支持静默状态与撤回请求，配对目录支持按已登记的原会话唤醒。[状态与空间管理](../design/mail-lifecycle.md) · [配对目录接入](../design/paired-folder-mail.md)
 
 首次使用时，`xdev help choose zh` 帮助选择本机工具、跨机会话、文件或界面入口。各组用法可按需查询，例如 `xdev help msg send`。
 
 ## 安装方式，二选一
 
-- **[手动安装](#安装与配对)**。下载同一发行的安装包和校验文件，在所选 Windows 设备上安装。跨设备传文件或执行命令时再配置 SSH。
-- **[交给 AI 安装](AI-DEPLOY.md)**。把下面一句话发给能操作目标电脑的助手。
+- **[手动安装](#安装与配对)**。取得同一发行的安装包和校验文件，在所选 Windows 设备上安装。跨设备传文件或执行命令时再配置 SSH。
+- **[交给 AI 安装](AI-DEPLOY.md)**。把下面这句话发给能操作目标电脑的助手。
 
 ```text
-请从 https://github.com/realhdx/xdev/releases/tag/v1.1.4 下载 Windows Pair 安装包和校验文件，按包内 AI 部署指南在我指定的 Windows 设备上安装或升级 xdev，并验证结果。
+请从 https://github.com/realhdx/xdev/releases/tag/v1.1.6 下载 xdev Windows Pair 1.1.6 安装包和同名 .sha256 校验文件，按包内 AI 部署指南在我指定的 Windows 设备上安装或升级 xdev，并验证结果。
 ```
 
 ## 运行条件
@@ -51,10 +51,10 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes lab-ssh "python --version"
 
 ### 2. 校验并解压
 
-从 [Windows Pair 1.1.4 发行页](https://github.com/realhdx/xdev/releases/tag/v1.1.4) 下载 `xdev-windows-pair-1.1.4.zip` 和同名 `.zip.sha256` 校验文件。部署多台时使用同一份包。在每台目标电脑的下载目录运行下面的 PowerShell。若没有 `py` 启动器，以 `& '解释器的完整路径'` 替换示例中的 `py -3.14`。
+从 [Windows Pair 1.1.6 发行页](https://github.com/realhdx/xdev/releases/tag/v1.1.6) 下载 `xdev-windows-pair-1.1.6.zip` 和同名 `.zip.sha256` 校验文件（部署多台时使用同一份包）。在每台目标电脑的下载目录运行下面的 PowerShell。若没有 `py` 启动器，以 `& '解释器的完整路径'` 替换示例中的 `py -3.14`。
 
 ```powershell
-$zip = (Resolve-Path '.\xdev-windows-pair-1.1.4.zip').Path
+$zip = (Resolve-Path '.\xdev-windows-pair-1.1.6.zip').Path
 $expected = ((Get-Content -LiteralPath ($zip + '.sha256') -TotalCount 1) -split '\s+')[0]
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $expected) { throw '发布包校验失败' }
 $kit = Join-Path (Split-Path $zip) ([IO.Path]::GetFileNameWithoutExtension($zip))
@@ -67,7 +67,7 @@ if ($LASTEXITCODE -ne 0) { throw '包内文件校验失败' }
 
 ### 3. 在各自的用户账户中安装
 
-**仅本机使用。** 在目标用户账户中运行以下命令，默认安装 CLI 和本地 MCP，目标设备可写为 `local`。仅需 CLI 时加 `--cli-only`。
+**仅本机使用。** 在目标用户账户中运行以下命令，默认安装到 `%LOCALAPPDATA%\CrossDeviceCollab`，包含 CLI 和本地 MCP，目标设备可写为 `local`。仅需 CLI 时加 `--cli-only`。
 
 ```powershell
 py -3.14 -I -B -X utf8 install.py install --expect-current none
@@ -82,11 +82,13 @@ py -3.14 -I -B -X utf8 install.py install --expect-current none --name 书房 --
 py -3.14 -I -B -X utf8 install.py install --expect-current none --name 实验室 --peer 书房 --peer-ssh study-ssh
 ```
 
-已有 xdev 的设备按「升级、回退与换机」操作。需要迁入旧信箱时，先恢复备份，再开始收信。
+安装或升级到默认根时，xdev 会按你对安装的授权为本机 AI 应用（目前是 Claude 的各配置目录）配置收信：只递固定格式的新信便条，可恢复，有记录。结果里的 `user_notice` 用白话说明改了什么、为什么风险低、怎样撤销；不需要时加 `--no-reception-setup`，随时可用 `xdev ai --reception-status` 查看、`xdev ai --reception-undo` 全部撤销（只恢复 xdev 自己写过、且仍是 xdev 所写值的项；你后来自己设的值保留）。安装或升级时已在运行的 Claude 聊天要重开一次（关闭后重新打开，或续接），xdev 才能叫醒它们；来信照常进收件箱，重开时补提醒。[说明](AI-DEPLOY.md#安装或升级)
+
+已有 xdev 的设备请直接按「[升级、回退与换机](#升级回退与换机)」操作（不要带 `--rehearsal`）。需要迁入旧信箱时，先恢复备份，再开始收信；如需在不触碰日用目录的前提下做单机演练，见「[单机隔离演练（可选）](#单机隔离演练可选)」。
 
 ### 4. 验证安装
 
-在每台已安装设备上，`--version` 应显示 `xdev 1.1.4 (windows-pair)`，`who` 应返回本机身份，`status` 应返回 `active_verified: true`。日常使用稳定入口 `xdev.cmd`，解压目录留作维护。
+在每台已安装设备上，`--version` 应显示 `xdev 1.1.6 (windows-pair)`，`who` 应返回本机身份，`status` 应返回 `active_verified: true`，且 `active` 与本包 `release.json` 中的 `runtime_sha256` 一致。日常使用稳定入口 `xdev.cmd`，解压目录留作维护。
 
 ```powershell
 $xdev = Join-Path $env:LOCALAPPDATA 'CrossDeviceCollab\xdev.cmd'
@@ -118,12 +120,16 @@ py -3.14 -I -B -X utf8 install.py status
 
 收件地址由**设备主名、客户端标识和原聊天 ID**组成。独立配置目录还可限定对应的用户配置。设备邮箱适合程序间留信；希望 AI 立即处理时，须指定能接收该信的原聊天。运行 `& $xdev ai --capabilities` 查看本版本各接收器支持的模式。
 
-在发件聊天中运行下面的例子。支持自动识别的宿主会填写发件身份和回信地址。`opencode` 是收件客户端标识，`$chat` 填目标宿主中的真实聊天 ID。给对方一个简短主题。需要在本次调用中等待答复时，可以在首信加 `--wait-reply 60`。
+在发件聊天中运行下面的例子。支持自动识别的宿主会填写发件身份和回信地址；宿主无法自动识别时，给发信命令加上已核实的 `--from-client` 和 `--from-session`。`opencode` 是收件客户端标识，`$chat` 填目标宿主中的真实聊天 ID，给对方一个简短主题。`preflight` 只核对目标聊天与最近报告的状态，不发信。需要对方答复时加 `--intent request_reply`；发信结果与 `msg status` 的 `recipient_wake_outcome` 会直接说明目标是否已被唤醒、原因，以及是否会自动再试（`none` / `scheduled` / `on_next_start` / `on_receiver_change` / `check_same_id`）。`woken: true` 只表示信一到就实时提醒、聊天也及时接住了（附 `wake_route` 和 `announced_at`）；下次启动才提醒报 `false`（`reminded_on_next_start`），事后才提醒报 `false`（`reminded_later`），提醒后很久才读或一直没读报 `"unconfirmed"`，并给出两个时间。Claude 聊天这次没叫到时，`follow_up.next` 和 `follow_up.alternatives` 写出替代办法：在收件设备启用文件钩子或等信钩子的命令、让聊天自己查收件箱的命令，以及按同一编号继续查。原因的完整列表见[客户端说明](CLIENTS.md)。
+
+需要在本次调用中等待答复时，可以在首信加 `--wait-reply 60`。等待结束后才到的回信，xdev 会经发件聊天自己的唤醒路线提醒它一次（Claude：xdev 钩子；Codex：队列），结果记在 `msg status <原信ID>` 的 `late_reply` 里：`delivered` 表示路线已确认（Codex 只在队列确认 `queued`/`already_queued` 时才算），`not_submitted` 表示没有交出去并写明原因，`unknown` 表示交出结果不明，先按同一编号核对，不要重寄；`failed` 表示没有确认提醒送到，`outcome` 写原因（如 `error`、`chat_not_ready`、`already_read`；`error` 是提醒途中出了错，出错若在交出之后，提醒也可能已经送到；Codex 的回信被撤回也记为 `chat_not_ready`），不会自动重试，回信没读的话可用 `msg wait --reply-to <原信ID>` 取回。等待进程意外退出时，下一次本机 `msg` 命令会补这一次提醒。等待结束时如果查收件箱碰上临时错误，`late_reply` 显示 `reply_check_pending`（原因 `reply_lookup_failed`），之后的本机 `msg` 命令会再查，查到就提醒一次；4 次都查失败时显示 `reply_check_gave_up`（`next: check_inbox`），之后的本机 `msg` 命令仍约每分钟补查一次，想马上拿到就用 `msg wait --reply-to <原信ID>`。补查的记录存在安装根的 `state\late-replies.scan`：修改时间是上次补查的时间，内容至多是查到哪一行的两个数字。这里说的本机 `msg` 命令不包括 `msg whoami` 和 `msg wait`。
 
 ```powershell
 & $xdev msg whoami
 $chat = '<目标聊天ID>'
-& $xdev msg send --to $peer --client opencode --session $chat --subject '核对导出行数' --text '请回复导出文件的数据行数。'
+& $xdev msg preflight --to $peer --client opencode --session $chat
+& $xdev msg send --to $peer --client opencode --session $chat --intent request_reply --subject '核对导出行数' --text '请回复导出文件的数据行数，并沿原信回复。'
+& $xdev msg status '<原信ID>'
 ```
 
 在**收件聊天**内按通知中的 ID 读信和回复，回复会沿原信地址返回。
@@ -137,7 +143,7 @@ $chat = '<目标聊天ID>'
 
 - **转寄与引用**。用 `msg forward 来信ID --to 设备 --client 客户端 --session 聊天ID --text '补充意见'` 附上完整原件。新收件人用 `msg reply` 回复转寄者，加 `--audience original-author` 可另回原作者。
 - **群发**。首信可用 `--also 设备 客户端 聊天ID` 追加收件人，各自保留已读和回信。用 `--audience all` 回复讨论成员。正文中引用的外部文件可用 `file push` 另行传送。
-- **查收**。在收件聊天用 `msg inbox --subject '导出'` 按主题查找。设备入箱表示信已保存，`current_turn_accepted` 表示客户端已接纳当前回合。原聊天标读并返回关联答复后，才可确认对方处理了这封信。停在队列、超时或结果未知时，用原信 ID 继续查询。
+- **查收**。在收件聊天用 `msg inbox --subject '导出' --as-client <客户端> --as-session <聊天ID>` 按主题查找。设备入箱表示信已保存，`current_turn_accepted` 表示客户端已接纳当前回合。原聊天标读并返回关联答复后，才可确认对方处理了这封信。停在队列、超时或结果未知时，用原信 ID 继续查询。默认的 `msg inbox` 与 `--unread-only` 都不列出 xdev 自己的、无需处理的唤醒回执（恢复期已结束 `expired`，或所指原信已读、已撤回）；仍未读原信的停放回执、业务通知和迟到回信照常列出。加 `--include-notices` 可一并列出，`msg status <原信ID>` 的 `xdev_notices` 也能查到。`--wait`、`--until-mail` 等新信时不计任何回执。
 
 ## 接入 AI 工具
 
@@ -154,9 +160,7 @@ $chat = '<目标聊天ID>'
 
 ### 哪些客户端能接收原聊天通知
 
-GitHub 信件到达后，xdev 会保存在指定聊天的本地信箱。聊天可用 `xdev msg inbox --wait 30` 在当前调用里等新信，并用返回的游标接续。Windows 可运行 `py -3.14 deploy/mail-listener.py install` 随登录启动收信，`status` 查看运行状态，`remove` 停用。
-
-用自己的 GitHub 账号建一个专用私仓，设备就多了一条跨网收信路线。信件在端点加密，用临时 Release 附件投递，收端持久入箱后清理。私仓、密钥和接收端由各用户自行管理。 [GitHub 私有信箱](../design/github-mail.md)
+用自己的 GitHub 账号建一个专用私仓，配对设备即可将信件在端点加密后以临时 Release 附件跨网投递，收件端持久入箱后清理。信件到达后保存在指定聊天的本地信箱；聊天可用 `xdev msg inbox --wait 30` 在当前调用里等新信，或从支持后台任务完成通知的宿主运行 `xdev msg inbox --until-mail --as-client <客户端> --as-session <聊天ID>` 静默等信，并用返回的游标接续（若返回终止状态 `hidden_profile_mail`，表示未读信在另一配置目录视图，须停止按原参数重调并改传对应 `--as-profile`）。Windows 可运行 `py -3.14 deploy/mail-listener.py install` 随登录启动收信，`status` 查看运行状态，`remove` 停用。[GitHub 私有信箱](../design/github-mail.md)
 
 第三方应用可让通知进入自己的常驻进程，或公开工具目录供 xdev 按语义和参数匹配。用 `xdev ai --discover` 查看这台设备已授权的入口。选择目标时可加 `--client 应用 --session 聊天ID` 做只读核对。[常驻接收](../design/resident-host.md) · [接口发现与模板](../design/host-discovery.md)
 
@@ -164,9 +168,9 @@ GitHub 信件到达后，xdev 会保存在指定聊天的本地信箱。聊天�
 | --- | --- |
 | `codex` | 聊天第一次调用 xdev 邮箱工具时会自动登记。设备上已有唯一可用的 Codex 宿主时，也能通过宿主按 ID 核实并通知其他原聊天。支持向当前回合提交或显式排队。 |
 | `dsh`、`opencode` | DeepSeek Harness 新装选 `--with-dsh`，已有安装可接入 `dsh` 客户端。宿主按原 ID 定位各自的根聊天。OpenCode 直接使用原会话 ID。两者都支持即时、排队或仅空闲时投递。 |
-| `claude` | 受限原生入口适配 Windows Desktop 缓存引擎 2.1.325，需活跃登记。以该原聊天的接纳、已读和回信确认实际可用性。 |
+| `claude` | 安装按你的授权为本机各配置目录接好公开文件钩子；默认发送和 `--queue` 都能叫醒空闲原聊天，`cd` 之后和重开后照常提醒。显式 `--queue` 时还可按原聊天真实消费证据选用已启用官方 Channels 的会话（均未晋升时按 `legacy → Channels → 公开钩子` 回落）。受限原生入口适配 Windows Desktop 缓存引擎 2.1.325（需活跃登记），其他引擎版本登记为原生管道候选。携带 `settings.json` 轮换的配置目录自动续接；启动器全新创建无钩子 `config` 目录时（预检报 `file_hook_profile_not_enrolled`），对新目录运行 `--enable-claude-hook --claude-home "<新目录>"`，并对不再使用的旧目录运行 `--disable-claude-hook --claude-home "<旧目录>"`。[客户端说明](CLIENTS.md#为-claude-配置启用公开文件钩子排队唤醒) |
 | `workbuddy`、`claude-channel`、`codebuddy-channel` | 启用相应插件或官方通道后，宿主可在打开或接入聊天时自动登记。发送时显式选择排队。以宿主回执或原聊天已读核对进度。 |
-| `antigravity` | 原生侧车可一次接入一个项目，按 ID 核对并投递给该项目的已有根聊天，也可只开放指定聊天。发送时用 `--queue`。原聊天接纳后的忙时排队位置仍需宿主确认。 |
+| `antigravity` | 原生侧车可接入一个或多个明确选定的项目或指定聊天，按 ID 核对并投递给已有根聊天。发送时用 `--queue`。原聊天接纳后的忙时排队位置仍需宿主确认。 |
 
 仅支持工具调用的宿主可在发件调用中等待回复。向网页聊天转交时，使用有权限操作该浏览器的助手，确认网站、浏览器配置和正式聊天地址。将获准发送的正文及信件 ID 提交后，重开同一聊天，核对已显示的原信和对应回答。由转交助手以自己的身份 `msg reply 原信ID` 并注明来源。常驻接收和忙时插话需由相应宿主另行支持。
 
@@ -197,5 +201,22 @@ GitHub 信件到达后，xdev 会保存在指定聊天的本地信箱。聊天�
 
 ## 升级、回退与换机
 
-- **升级或回退**。在解压目录运行 `py -3.14 -I -B -X utf8 install.py status` 记下 `active`。升级运行 `install.py upgrade --expect-current 当前摘要`，回退运行 `install.py rollback --expect-current 当前摘要`，都使用同一 Python 前缀。在各升级或回退的设备核对版本，重连相关客户端的 xdev 服务。回退还可用 `--version` 或 `--release` 选择本机已有版本。
-- **带信箱迁机**。先完成在途任务，暂停对旧信箱的写入。在旧机用 `py -3.14 -I -B -X utf8 migrate.py export --archive 'D:\备份\xdev-mail.zip'` 导出。新机登记原身份键及别名，按需重新配对 SSH，在**新装且尚未收信**的目标上，用 `migrate.py restore --archive 'D:\备份\xdev-mail.zip' --sha256 导出摘要` 恢复。文件附件、SSH 凭据、AI 账户和原聊天登记需分别处理。[迁移与兼容选项](AI-DEPLOY.md#迁移与兼容选项)
+- **常规单机或双机滚动升级**。在每台设备的新版解压目录运行 `py -3.14 -I -B -X utf8 verify.py .`，再运行 `py -3.14 -I -B -X utf8 install.py status` 记下该设备自己的当前 `active` 摘要，随后运行 `py -3.14 -I -B -X utf8 install.py upgrade --expect-current <当前摘要>`（常规默认根升级**不带** `--rehearsal` 或 `--root`）。已配对的两台设备可按单台依次升级（先升级一台并核对 `& $xdev --version` 与 `install.py status` 为 `active_verified: true`，再升级对机），两端都完成后分别运行 `& $xdev who --host <对机主名>` 双向核对身份键（`who` 不返回版本，各机版本以本机 `& $xdev --version` 与 `install.py status` 为准），并在各客户端重连 xdev MCP 服务后用 `xdev_who` 确认 `reload_required` 为假。
+- **回退到上一版本或 1.1.4**。在解压目录先运行 `py -3.14 -I -B -X utf8 install.py status` 读取当前 `active` 摘要，再运行 `py -3.14 -I -B -X utf8 install.py rollback --version 1.1.4 --expect-current <当前摘要>`（也可省略 `--version` 回退上一已装版本），随后在各客户端重连 xdev 服务并复核版本。[从 1.1.6 回退到 1.1.4 注意事项](RELEASE-NOTES.md#从-116-回退到-114)
+- **带信箱迁机**。先完成在途任务，暂停对旧信箱的写入（若启用过 Claude 公开文件钩子，迁机或移除旧安装根前先对各已启用目录运行 `xdev ai --disable-claude-hook --claude-home "<配置目录>"`）。在旧机用 `py -3.14 -I -B -X utf8 migrate.py export --archive 'D:\备份\xdev-mail.zip'` 导出。新机登记原身份键及别名，按需重新配对 SSH，在**新装且尚未收信**的目标上，用 `migrate.py restore --archive 'D:\备份\xdev-mail.zip' --sha256 导出摘要` 恢复。文件附件、SSH 凭据、AI 账户和原聊天登记需分别处理。[迁移与兼容选项](AI-DEPLOY.md#迁移与兼容选项)
+
+### 单机隔离演练（可选）
+
+如需在不触碰日常 `%LOCALAPPDATA%\CrossDeviceCollab` 安装的前提下单独演练安装包，可选取全新的本机空目录并加 `--root "$ReviewRoot"` 与 `--rehearsal`（注意：Windows 跨机 SSH 请求固定调用对机默认 `CrossDeviceCollab` 入口，单机演练目的地只选 `local`）：
+
+```powershell
+$ReviewRoot = Join-Path $env:LOCALAPPDATA 'xdev-116-rehearsal'
+if (Test-Path -LiteralPath $ReviewRoot) { throw '请选择尚不存在的演练目录' }
+py -3.14 -I -B -X utf8 install.py --root "$ReviewRoot" install --rehearsal --expect-current none
+$TestXdev = Join-Path $ReviewRoot 'xdev.cmd'
+& $TestXdev --version
+& $TestXdev who --host local
+py -3.14 -I -B -X utf8 install.py --root "$ReviewRoot" status
+```
+
+演练目录内的升级与回退同样在子命令前加 `--root "$ReviewRoot"`（升级保留 `--rehearsal`）。清理演练目录前，若曾对临时 Claude 配置启用过公开文件钩子，先运行 `& $TestXdev ai --disable-claude-hook --claude-home "<临时配置目录>"`。

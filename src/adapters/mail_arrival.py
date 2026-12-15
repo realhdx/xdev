@@ -19,8 +19,8 @@ from src.adapters import sessions
 from src.runtime import device_names, github_mail, messages, outbox, session_relay, transport
 
 
-def _reader(path):
-    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+def _reader(path, *, timeout=5):
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)
 
 
 def host_accepted(root, seq, identifier, received_at):
@@ -28,7 +28,7 @@ def host_accepted(root, seq, identifier, received_at):
     path = Path(root) / "state" / "github-mail.sqlite3"
     if not path.is_file():
         return False
-    with closing(_reader(path)) as db:
+    with closing(_reader(path, timeout=0.25)) as db:
         if "accepted_letter" not in {r[1] for r in db.execute("PRAGMA table_info(local_events)")}:
             return False
         return db.execute("SELECT 1 FROM local_events WHERE inbox_seq=? AND accepted_letter=? "
@@ -263,7 +263,7 @@ class Subscription:
                                 status = "unknown"
                             wake_recovery.finish_admission(self.root, letter[0], owner, status)
                     else:
-                        status = "waiting_for_other_route" if previous == "reserved" else "suppressed"
+                        status = "waiting_for_other_route" if previous in {"reserved", "ledger_busy"} else "suppressed"
                 retry = status in ("not_submitted", "waiting_for_other_route")
                 delay = min(300, 2 ** min(claimed[0], 9)) if retry else 0
                 with db:

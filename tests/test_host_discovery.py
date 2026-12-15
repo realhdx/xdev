@@ -175,6 +175,11 @@ print(json.dumps({**resp,**r}))
         self.configure({"beta": native})
         ignored = sessions.discover(self.root, self.client, self.sid)
         self.assertEqual(ignored["providers"][0]["clients"][self.client]["reason"], "no_semantic_mapping")
+        guide = ignored["mapping_guide"]
+        self.assertEqual(guide["providers"], [{"provider": "beta", "client": self.client,
+                                               "reason": "no_semantic_mapping"}])
+        self.assertIsNone(guide["roles"]["submit"]["tool"])
+        self.assertEqual(set(guide["roles"]["resolve"]["outputs"]), {"session", "original", "instance"})
         self.assertEqual(self.commands(), [])
         self.configure({"beta": {**native, "accept_declared_roles": True}})
         self.assertEqual(self.deliver("declared", True)["status"], "queued")

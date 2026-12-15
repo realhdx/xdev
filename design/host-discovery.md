@@ -42,6 +42,16 @@
 }
 ```
 
+### 宿主升级后
+
+对已授权的同一个服务，xdev 在提交前重新读取公开工具目录，核对字段、原聊天、宿主实例及本次要求的投递位置。若服务声明了角色，工具和字段改名后可自动重新匹配。手工映射失效时，发现结果中的 `mapping_guide` 列出哪个服务需要修改，以及查找、投递各缺哪类字段。按该服务的公开文档补齐本机映射，再核对原聊天即可。一次查询不会唤醒模型。
+
+用同一个原信编号查 `msg status`。宿主接纳、原聊天已读和关联回信分别有记录。若已经写给宿主、回执丢失，升级后也保留该次结果为未知。接收端用 `xdev recipe scopes --client <应用>` 找到本机授权范围，再用 `xdev recipe list --client <应用> --scope <范围>` 查看哪些方案积累了使用证据。
+
+要参与自动学习，接收应用在原聊天每次调用 xdev 的 MCP 请求元数据 `_meta["xdev/session"]` 中传入 `client`、`session` 和可选的 `host_instance`。最后一个字段来自该宿主公开的查找结果 `instance`。xdev 在本机比对其摘要，把同一原信的一次宿主接纳与该实例内的一次读信或关联回信核在一起。缺少实例标识时，聊天照常通信。三个不同原信积累连续成功，并覆盖至少两个原聊天或宿主实例，才会自动采用新方案。重复查信不会增加次数。
+
+同一客户端配置了多个目录时，宿主还需在该元数据的 `catalog` 字段注明本机登记的目录名，才能把消费记录归给正确的方案。仅有一个已授权 MCP 目录的客户端修好映射后，可在接收机运行 `xdev ai --client <应用> --session <聊天ID> --recipe-policy candidate -- <原信ID>`，按原信的即时或排队要求再核对一次。已有消费证据时，改用 `temporary` 可仅对这个聊天暂用，`permanent` 可显式采纳该授权范围内的方案。
+
 ### 结果和优先级
 
 | 结果 | 如何理解 |
@@ -64,6 +74,12 @@ Use `xdev ai --capabilities` for static contracts, `xdev ai --discover` to inspe
 The resolver must be read-only and echo the exact session with a positive original-chat check and a host instance identifier. This template accepts top-level string inputs and top-level receipt fields. Dispatch verifies the instance and mapped schemas again. A successful native receipt must echo the exact session and notice ID, confirm acceptance, and report `current_turn`, `next_turn` or `original_session`. Queue-only providers require explicit queuing. A missing or mismatched receipt locks the original notice in an unknown state for reconciliation.
 
 **Provider-published MCP mapping.** On the resolve tool, use `_meta["io.xdev/receiver"]` with `version: 1`, `client`, `role: "resolve"`, and the `inputs` and `outputs` maps illustrated above. On the delivery tool set `role: "submit"` and include its `placements`. Set `annotations.readOnlyHint: true` only on the resolver. Each role must be unique for that client. A compatible host can choose its own native tool names.
+
+**After a host upgrade.** Immediately before dispatch, xdev checks the public catalog, schema, original chat, host instance and requested placement again. An opted-in host can rename its tools and fields by publishing updated role mappings. When a manual map needs repair, `mapping_guide` identifies the provider and gives the lookup and delivery fields to fill from its documentation. Discovery sends no notice. If a write has already started and the receipt is missing, the original ID stays pending reconciliation across upgrades. Check it with `xdev msg status <id>`. On the receiving device, `xdev recipe scopes --client <app>` lists local policy scopes and `xdev recipe list --client <app> --scope <scope>` shows the evidence-backed choices.
+
+**How a host contributes evidence.** Include the client and session in the MCP request metadata `_meta["xdev/session"]`. To enable learning, also set `host_instance` to the instance identifier returned by the host’s public resolver. xdev compares the digest locally and correlates admission with a read or linked reply in that instance. Mail still works when the field is absent. Automatic adoption requires three distinct successful letters in a row spanning at least two chats or host instances. Reading a letter twice counts once.
+
+If several catalogs cover one client, include the locally configured provider name in the same metadata's `catalog` field to credit the right host. For a client with one approved MCP catalog, run `xdev ai --client <app> --session <chat-id> --recipe-policy candidate -- <letter-id>` locally after repairing a map. It rechecks the original letter in its original delivery mode. Once consumption is verified, `temporary` selects the proven mapping for this chat and `permanent` adopts it in the local grant.
 
 **Native lightweight catalogs.** An approved command can also implement `xdev.host-catalog.v1` without the MCP SDK. Set `session_host_catalogs.<provider>.argv` locally; optionally restrict it to a list of `clients`. Each invocation reads/writes one JSON object on standard input/output. Replies echo `protocol`, `provider`, `op`, `request_id` and any supplied `instance`, `client`, `session`. The three operations are:
 

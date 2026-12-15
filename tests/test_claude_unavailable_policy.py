@@ -53,7 +53,7 @@ class UnavailablePolicyTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as writer:
             writer.execute("BEGIN EXCLUSIVE")
             self.assertEqual(sessions.readiness(self.root, "claude", CHAT, allow_queue=True),
-                             {"state": "incomplete", "reason": "recipe_policy_unverified"})
+                             {"state": "incomplete", "reason": "recipe_policy_unverified", "policy_storage": "busy"})
             blocked = sessions.notify(self.root, notice)
             self.assertFalse(blocked["submitted"])
             self.assertEqual(blocked["diagnostic_code"], "recipe_policy_unverified")
@@ -82,12 +82,11 @@ class UnavailablePolicyTests(unittest.TestCase):
 
     def test_hot_journal_does_not_change_decisions_until_sqlite_can_recover(self):
         self.retire_legacy()
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("CREATE TABLE fixture_content(n INTEGER, content BLOB)")
         workload = """import os, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.execute("PRAGMA cache_size=1")
 db.execute("BEGIN IMMEDIATE")
+db.execute("CREATE TABLE fixture_content(n INTEGER, content BLOB)")
 db.executemany("INSERT INTO fixture_content VALUES(?, zeroblob(8192))", ((i,) for i in range(400)))
 os._exit(0)
 """
@@ -95,13 +94,14 @@ os._exit(0)
         journal = self.path.with_name(self.path.name + "-journal")
         self.assertTrue(journal.is_file())
         self.assertEqual(claude.recipe_route_states(self.root, CHAT)["recipe_state"], "history_unavailable")
-        blocked = claude.submit(self.root, "hot", CHAT, allow_registered_channel=True)
-        self.assertEqual(blocked["error_code"], "CLAUDE_RECIPE_POLICY_UNVERIFIED")
+        blocked = claude.route_readiness(self.root, CHAT, allow_queue=True)
+        self.assertEqual(blocked["policy_storage"], "hot_journal")
         self.assertTrue(journal.is_file())
         self.peer.assert_not_called()
         self.post.assert_not_called()
+        self.assertEqual(claude.recipe_route_states(self.root, CHAT, allow_recovery=True)["legacy"], "retired")
         with closing(sqlite3.connect(self.path)) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM fixture_content").fetchone()[0], 0)
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='fixture_content'").fetchone())
         self.assertEqual(claude.recipe_route_states(self.root, CHAT)["legacy"], "retired")
 
     def test_first_use_capacity_and_pinned_profile_keep_prior_routes(self):
@@ -171,7 +171,9 @@ os._exit(0)
         with patch.object(claude, "_submit_legacy", return_value=evidence) as submit, \
                 patch.object(recipes, "record", side_effect=sqlite3.OperationalError("fixture write failure")):
             result = claude.submit(self.root, "confirmed", CHAT)
-            self.assertEqual(result, {**evidence, "recipe_state": "history_unavailable"})
+            # P4 (1): the result also names the route it took.
+            self.assertEqual(result, {**evidence, "recipe_state": "history_unavailable",
+                                      "route_taken": {"route": "legacy_pipe"}})
             submit.assert_called_once()
             self.post.assert_not_called()
 

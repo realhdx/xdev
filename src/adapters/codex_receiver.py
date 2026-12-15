@@ -106,6 +106,26 @@ def _binding(row):
     return {key: row[key] for key in ("pipe_path", "host_pid", "host_started_at")}
 
 
+def registration_observation(root, thread):
+    """Check only whether xdev has a local row for this exact UUID. Never contact its host."""
+    thread = _thread(thread)
+    path = Path(root) / "state/codex-receiver/receiver.sqlite3"
+    try:
+        if any(p.is_symlink() or p.is_junction() for p in path.parents):
+            return "unobserved"
+        _regular(path)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='receivers' AND type='table'").fetchone():
+                return "unobserved"
+            found = db.execute("SELECT 1 FROM receivers WHERE thread=? LIMIT 1", (thread,)).fetchone()
+        return "local_record_present" if found else "no_local_record"
+    except FileNotFoundError:
+        return "no_local_record"
+    except (OSError, ValueError, sqlite3.Error):
+        return "unobserved"
+
+
 def _live_host(binding):
     process = _process(binding["host_pid"])
     image = PureWindowsPath(process["image"]) if process else None
@@ -166,13 +186,14 @@ def _unknown(receipt, code):
 
 
 def _previous(row, receipt, notice_hash):
+    replay = {**receipt, "replayed": True, "repeat_suppressed": True, "first_attempted_at": row["attempted_at"]}
     if row["notice_hash"] != notice_hash:
-        return _unknown(receipt, "CODEX_NATIVE_MESSAGE_ID_CONFLICT")
+        return _unknown(replay, "CODEX_NATIVE_MESSAGE_ID_CONFLICT")
     if row["status"] == "admitted":
-        return {"ok": True, "status": "already_admitted", **receipt,
+        return {"ok": True, "status": "already_admitted", **replay,
                 "admission_evidence": "native_send_now_accepted", "model_status": "unverified",
                 "read_status": "unverified"}
-    return _unknown(receipt, "CODEX_NATIVE_PREVIOUS_ATTEMPT_UNVERIFIED")
+    return _unknown(replay, "CODEX_NATIVE_PREVIOUS_ATTEMPT_UNVERIFIED")
 
 
 def _native_payload(raw):

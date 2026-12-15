@@ -11,10 +11,11 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 from weakref import WeakValueDictionary
-from src.adapters import recipe_history as history
+from src.adapters import recipe_history as history, recipe_recovery as recovery
 
 
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
@@ -102,9 +103,10 @@ def _optional_storage(operation):
     def run(*args, **kwargs):
         try:
             return operation(*args, **kwargs)
-        except (OSError, sqlite3.DatabaseError):
+        except (OSError, sqlite3.DatabaseError) as error:
             result = _baseline(kwargs["baseline"], kwargs["observed"])
             result["recipe_state"] = "history_unavailable"
+            result["policy_storage"] = recovery.diagnostic(error)
             return result
     return run
 
@@ -127,14 +129,56 @@ def _local_writer(path):
         writer.release()
 
 
+def _present(path):
+    try:
+        path.stat()
+        return True
+    except FileNotFoundError:
+        for suffix in ("-journal", "-wal", "-shm"):
+            try:
+                path.with_name(path.name + suffix).stat()
+            except FileNotFoundError:
+                continue
+            raise recovery.Hold("unexpected_journal_set")
+        return False
+
+
+def _initialize(path, now):
+    # Never expose an uncommitted first schema at the canonical path, even if
+    # this process dies halfway through its first SQLite write. A competing
+    # writer can publish first; we never replace that writer's database.
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".recipe-init-") as temp:
+        staged = Path(temp) / path.name
+        with closing(sqlite3.connect(staged)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for statement in _DDL:
+                db.execute(statement)
+            with history.writing(db, now):
+                pass
+        try:
+            if os.name == "nt":
+                os.rename(staged, path)  # Windows rename refuses an existing destination.
+            else:
+                os.link(staged, path)
+        except FileExistsError:
+            pass
+
+
 @contextmanager
 def _writer(path, now):
-    with _local_writer(path), closing(sqlite3.connect(path, timeout=2.0)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        for statement in _DDL:
-            db.execute(statement)
-        with history.writing(db, now):
-            yield db
+    with _local_writer(path):
+        if not _present(path):
+            _initialize(path, now)
+        with closing(recovery.read_connection(path, allow_recovery=True)):
+            pass
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=2.0)) as db, db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            recovery.checked_schema(db)
+            for statement in _DDL:
+                db.execute(statement)
+            with history.writing(db, now):
+                yield db
 
 
 @contextmanager
@@ -145,7 +189,7 @@ def _maintained(db, domain, canonical, now):
 
 
 @_optional_storage
-def decide(root, client, session, *, scope, baseline, observed):
+def decide(root, client, session, *, scope, baseline, observed, allow_recovery=False):
     """Read a local decision. A previously unseen observation changes no state."""
     for tag in (client, scope, baseline, observed):
         _label(tag)
@@ -153,15 +197,9 @@ def decide(root, client, session, *, scope, baseline, observed):
     path = _path(root)
     # Path.exists() hides permission and I/O errors on supported Python versions.
     # Only a genuinely absent database is the ordinary first-use case.
-    try:
-        path.stat()
-    except FileNotFoundError:
+    if not _present(path):
         return _baseline(baseline, observed)
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as db:
-        db.execute("BEGIN")
-        # An existing file without a committed schema cannot establish an exclusion policy.
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='domains'").fetchone():
-            return {**_baseline(baseline, observed), "recipe_state": "history_unavailable"}
+    with closing(recovery.read_connection(path, allow_recovery=allow_recovery)) as db:
         row = _domain(db, client, scope)
         if not row:
             if history.full(db):
@@ -242,7 +280,7 @@ def _known_admission(db, domain, canonical, state, session, letter, observed, ac
 
 def _replay(path, client, scope, session, letter, baseline, observed, accepted, policy):
     fallback = {**_baseline(baseline, observed), "duplicate": True}
-    if not path.is_file():
+    if not _present(path):
         return fallback
     # A cached host response can describe an admission older than the entire
     # local ledger. Only a still-valid recorded proof can apply an operator choice.
@@ -260,10 +298,7 @@ def _replay(path, client, scope, session, letter, baseline, observed, accepted, 
             if history.full(db):
                 fallback["recipe_state"] = "history_capacity"
             return fallback
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as db:
-        db.execute("BEGIN")
-        if not history.exists(db, "domains"):
-            return fallback
+    with closing(recovery.read_connection(path)) as db:
         row = _domain(db, client, scope)
         if not row:
             if history.full(db):
@@ -298,7 +333,7 @@ def record(root, client, session, *, scope, baseline, observed, message_id, acce
     if replayed:
         return _replay(path, client, scope, session, letter, baseline, observed, accepted, policy)
     setup_needed = accepted and observed != baseline
-    if not path.exists() and not setup_needed:
+    if not _present(path) and not setup_needed:
         return _baseline(baseline, observed)
     path.parent.mkdir(parents=True, exist_ok=True)
     now = time.time()
@@ -382,9 +417,9 @@ def apply_confirmed(root, client, session, identifier, *, scope, policy):
         return None
     session, letter = _identity(session), _identity(identifier)
     path = _path(root)
-    if not path.is_file():
-        return None
     try:
+        if not _present(path):
+            return None
         now = time.time()
         with _writer(path, now) as db:
             row = _domain(db, _label(client), _label(scope))
@@ -404,9 +439,9 @@ def apply_confirmed(root, client, session, identifier, *, scope, policy):
                     return _promote(db, domain, canonical, label, proof=(session, letter), duplicate=True)
                 db.execute("INSERT OR REPLACE INTO exceptions VALUES (?,?,?,?)", (domain, session, label, now + 86400))
                 return _view(canonical, "temporary", duplicate=True)
-    except (OSError, sqlite3.DatabaseError):
+    except (OSError, sqlite3.DatabaseError) as error:
         # The independent admission gate still protects the letter from a second submission.
-        return {"recipe_state": "history_unavailable", "promoted": False}
+        return {"recipe_state": "history_unavailable", "promoted": False, "policy_storage": recovery.diagnostic(error)}
 
 
 def manage(root, client, *, scope, action="list", label=None, baseline=None):
@@ -425,14 +460,13 @@ def manage(root, client, *, scope, action="list", label=None, baseline=None):
     base = {"ok": False, "client": client, "scope": scope, "canonical": baseline}
     try:
         path = _path(root)
-        if not path.is_file():
+        if not _present(path):
             if action == "list":
                 return history.inventory(None, None, client, scope, baseline, now)
             return {**base, "status": "canonical_protected" if action != "release" and label == baseline else "recipe_not_found"}
         if action == "list":
-            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as db:
-                db.execute("BEGIN")
-                row = _domain(db, client, scope) if history.exists(db,"domains") else None
+            with closing(recovery.read_connection(path)) as db:
+                row = _domain(db, client, scope)
                 return history.inventory(db, row, client, scope, baseline, now)
         with _writer(path, now) as db:
             row = _domain(db, client, scope)
@@ -466,8 +500,9 @@ def manage(root, client, *, scope, action="list", label=None, baseline=None):
                 history.clear_label(db,domain,label)
                 db.execute("INSERT INTO recipe_retired VALUES (?,?)", (domain,label))
                 return {**base, "ok": True, "status": "retired", "changed": True}
-    except (OSError, sqlite3.DatabaseError):
-        return {**base, "status": "history_unavailable"}
+    except (OSError, sqlite3.DatabaseError) as error:
+        reason = recovery.diagnostic(error)
+        return {**base, "status": "history_unavailable", "policy_storage": reason, "next_action": recovery.HINTS[reason]}
 
 
 def list_scopes(root, *, client=None, after_id=0):
@@ -479,12 +514,9 @@ def list_scopes(root, *, client=None, after_id=0):
     result = {"ok": True, "status": "listed", "scopes": [], "next_after_id": None}
     try:
         path = _path(root)
-        if not path.is_file():
+        if not _present(path):
             return result
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as db:
-            db.execute("BEGIN")
-            if not history.exists(db, "domains"):
-                return result
+        with closing(recovery.read_connection(path)) as db:
             query = "SELECT id,client,scope,canonical FROM domains WHERE id>?"
             params = [after_id]
             if client is not None:
@@ -496,5 +528,6 @@ def list_scopes(root, *, client=None, after_id=0):
             if len(rows) > 64:
                 result["next_after_id"] = rows[63][0]
             return result
-    except (OSError, sqlite3.DatabaseError):
-        return {**result, "ok": False, "status": "history_unavailable"}
+    except (OSError, sqlite3.DatabaseError) as error:
+        reason = recovery.diagnostic(error)
+        return {**result, "ok": False, "status": "history_unavailable", "policy_storage": reason, "next_action": recovery.HINTS[reason]}

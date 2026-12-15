@@ -13,6 +13,18 @@ from src.runtime import messages, session_relay as relay
 
 
 class SessionRelayTests(unittest.TestCase):
+    def test_not_submitted_survives_projection_and_conflicting_write_stays_unknown(self):
+        (self.dest.root / "state").mkdir(exist_ok=True)
+        for identifier, extra, expected in (("stopped", {}, "not_submitted"),
+                                            ("uncertain", {"native_write_attempted": True}, "unknown")):
+            notice = {"id": identifier, "client": "workbuddy", "session": self.b["session"]}
+            host = {"status": "unsupported_notice", "outcome": "not_submitted", "ok": False, **extra}
+            with patch.object(relay, "_guarded_native", return_value=host) as call:
+                initial = relay._notify_once(self.dest.root, notice, True)
+                repeat = relay._notify_once(self.dest.root, notice, True)
+            self.assertEqual((initial["outcome"], repeat["outcome"]), (expected, expected))
+            call.assert_called_once()
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -9,6 +9,7 @@ from contextlib import closing
 
 from src.runtime import messages, transport
 from src.runtime.device_names import valid_name
+from src.runtime.diagnostics import PublicValueError
 
 
 def stable_id(prefix, *parts):
@@ -91,7 +92,7 @@ def batch_state(root, author, operation, fingerprint, *, receipt=None):
         db.execute("INSERT OR IGNORE INTO plans VALUES (?,?,?)", (author_id, operation, fingerprint))
         saved, = db.execute("SELECT fingerprint FROM plans WHERE author=? AND operation=?", (author_id, operation)).fetchone()
         if saved != fingerprint:
-            raise ValueError("This batch ID already belongs to a different message or list of recipients. "
+            raise PublicValueError("This batch ID already belongs to a different message or list of recipients. "
                              "Check the original per-recipient copy IDs with msg status before resending. "
                              "Use an explicit new --id only for an intentionally separate batch.")
         if receipt is not None:

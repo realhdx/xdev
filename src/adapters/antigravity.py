@@ -557,15 +557,20 @@ def _handle(directory, executable, sessions, payload, *, projects=(), recipe_roo
                 raise ValueError("The same notification ID already reserves a different payload")
             observed = json.loads(old[2]) if old[2] else _trace_notice(session, notice)
             template = observed.pop("_trace_recipe", None) if observed else None
+            first_at = observed.pop("_first_admitted_at", None) if observed else None
             accepted = old[1] == "accepted" or observed is not None
             if accepted and old[1] != "accepted":
+                first_at = first_at or (observed.get("created_at") if isinstance(observed, dict) else None)
+                stored_obs = {**observed, **({"_first_admitted_at": first_at} if first_at else {})}
                 db.execute("UPDATE admissions SET state='accepted',evidence=? WHERE session=? AND message_id=?",
-                           (json.dumps(observed), session, identifier))
+                           (json.dumps(stored_obs), session, identifier))
                 db.commit()
             return {**receipt, "ok": accepted, "status": "already_admitted" if accepted else "unknown",
+                    "replayed": True, "repeat_suppressed": True,
                     "native_write_confirmed": accepted,
                     "admission_evidence": "native_original_session_notice" if accepted else "unverified",
                     "native_notice": observed,
+                    **({"first_admitted_at": first_at} if first_at is not None else {}),
                     **({"_trace_recipe": template} if template is not None else {}),
                     **({} if accepted else {"outcome": "unknown",
                                             "error_code": "ANTIGRAVITY_NATIVE_NOTICE_NOT_OBSERVED",
@@ -596,9 +601,10 @@ def _handle(directory, executable, sessions, payload, *, projects=(), recipe_roo
                     "native_submission_returned": True, "native_write_confirmed": False,
                     "admission_evidence": "unverified", "error_code": "ANTIGRAVITY_NATIVE_NOTICE_NOT_OBSERVED",
                     "retry_policy": "inspect_same_notice_only_no_native_resend"}
+        first_at = (observed.get("created_at") if isinstance(observed, dict) else None) or datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         with closing(sqlite3.connect(directory / "admissions.sqlite3", timeout=5)) as db:
             db.execute("UPDATE admissions SET state='accepted',evidence=? WHERE session=? AND message_id=?",
-                       (json.dumps({**observed, "_trace_recipe": template}), session, identifier))
+                       (json.dumps({**observed, "_trace_recipe": template, "_first_admitted_at": first_at}), session, identifier))
             db.commit()
         return {**receipt, "ok": True, "status": "admitted", "native_write_confirmed": True,
                 "native_api": "agentapi send-message", "admission_evidence": "native_original_session_notice",

@@ -23,6 +23,30 @@ class InputTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows desktop required")
 class FixtureTests(unittest.TestCase):
+    def _call(self, backend, action, *, tries=3, **options):
+        """An action that is safe to repeat. Each helper call starts PowerShell, compiles a C# type and loads UI
+        Automation (8-11 s measured on this loaded laptop), so a busier machine can pass the helper's 18 s bound
+        and return UI_TIMEOUT. That bound is the product's, not this test's claim."""
+        for _ in range(tries - 1):
+            reply = backend.run(action, **options)
+            if reply.get("error_code") != "UI_TIMEOUT":
+                return reply
+        return backend.run(action, **options)
+
+    def _snapshot_showing(self, backend, target, child, name, *, timeout=90):
+        """Poll read-only snapshots until a node named `name` appears. WPF raises a UI Automation Invoke
+        asynchronously on the fixture's dispatcher (the helper only reports status "dispatched"), so one snapshot
+        taken right after invoke can still show the old tree, or catch it mid-update and fail as UI_PROVIDER_FAILED
+        with no "nodes" (KeyError 'nodes' under load, integration test-health 12-15). UI_TIMEOUT is retried too."""
+        deadline = time.monotonic() + timeout
+        while True:
+            last = backend.run("snapshot", target=target)
+            if last.get("ok") and name in {node["name"] for node in last["nodes"]}:
+                return last
+            if last.get("error_code") == "STALE_TARGET" or child.poll() is not None or time.monotonic() >= deadline:
+                self.fail(f"{name!r} never appeared in a snapshot (last {last}, fixture exit {child.poll()})")
+            time.sleep(0.25)
+
     def test_snapshot_edit_invoke_and_stale_references(self):
         # Test the same ordinary local-file layout as the installed application.
         # A development checkout can itself be in a Windows Internet-zone folder.
@@ -33,7 +57,7 @@ class FixtureTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("fixture_windows_backend", staging / module.name)
         backend = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(backend)
-        preflight = backend.run("targets", app="xdev-no-such-fixture-app")
+        preflight = self._call(backend, "targets", app="xdev-no-such-fixture-app")
         if preflight.get("error_code") in {"NO_INTERACTIVE_DESKTOP", "UI_AUTOMATION_UNAVAILABLE"}:
             self.skipTest(preflight["error_code"])
         self.assertTrue(preflight["ok"], preflight)
@@ -77,21 +101,25 @@ class FixtureTests(unittest.TestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-        self.addCleanup(child.wait, 5)
+        # TerminateProcess is asynchronous: a loaded machine took more than 5 s to reap the PowerShell/WPF fixture.
+        self.addCleanup(child.wait, 60)
         self.addCleanup(child.terminate)
-        deadline = time.monotonic() + 24
+        # Event-based (polls until the window is listed or the fixture exits); the cap only bounds a hang.
+        deadline = time.monotonic() + 90
         item = None
         while item is None and time.monotonic() < deadline:
             listing = backend.run("targets", app="powershell.exe")
             if listing.get("error_code") == "NO_INTERACTIVE_DESKTOP":
                 self.skipTest("No access to the interactive input desktop")
+            if listing.get("error_code") == "UI_TIMEOUT":
+                continue
             self.assertTrue(listing["ok"], listing)
             item = next((row for row in listing["targets"] if row["title"] == title), None)
             if not item:
                 self.assertIsNone(child.poll(), "The fixture closed before its window was visible")
         self.assertIsNotNone(item, "Fixture window was not found")
         target = item["target"]
-        snapshot = backend.run("snapshot", target=target)
+        snapshot = self._call(backend, "snapshot", target=target)
         self.assertTrue(snapshot["ok"], snapshot)
         self.assertFalse(snapshot["truncated"])
         public = json.dumps(snapshot)
@@ -107,14 +135,14 @@ class FixtureTests(unittest.TestCase):
         edit, button = controls["Edit", "Draft field"], controls["Button", "Apply draft"]
         self.assertIn("set-value", edit["actions"])
         self.assertIn("invoke", button["actions"])
-        written = backend.run("set-value", target=target, ref=edit["ref"], value="semantic check")
+        written = self._call(backend, "set-value", target=target, ref=edit["ref"], value="semantic check")
         self.assertTrue(written["ok"], written)
         invoked = backend.run("invoke", target=target, ref=button["ref"])
-        self.assertTrue(invoked["ok"], invoked)
-        after = backend.run("snapshot", target=target)
-        self.assertIn("Applied semantic check", {node["name"] for node in after["nodes"]})
-        stale = backend.run("invoke", target=target, ref=button["ref"])
+        if invoked.get("error_code") != "UI_TIMEOUT":  # timed out: outcome unknown, never repeated; the poll decides
+            self.assertTrue(invoked["ok"], invoked)
+        self._snapshot_showing(backend, target, child, "Applied semantic check")
+        stale = self._call(backend, "invoke", target=target, ref=button["ref"])
         self.assertEqual(stale.get("error_code"), "STALE_REF", stale)
         parts = target.split(":")
         parts[3] = str(int(parts[3]) + 1)
-        self.assertEqual(backend.run("snapshot", target=":".join(parts))["error_code"], "STALE_TARGET")
+        self.assertEqual(self._call(backend, "snapshot", target=":".join(parts))["error_code"], "STALE_TARGET")

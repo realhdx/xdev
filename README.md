@@ -1,6 +1,6 @@
 # xdev —— AI 跨会话协作通道
 
-**简体中文** · [English](README.en.md)　｜　[功能概览](#功能概览) · [我的应用怎么接？](#我的-ai-应用能接吗) · [Windows 安装](#windows-pair) · [Linux 安装](#linux-mail)
+**简体中文** · [English](README.en.md)　｜　[功能概览](#功能概览) · [我的 AI 应用能接吗？](#我的-ai-应用能接吗) · [Windows 安装](#开始使用) · [Linux 预览](#linux-mail)
 
 生成式 AI 的爆发降低了知识生产和艺术创作的技术门槛，让更多人得以施展才华，把想法迅速变成作品。产出能随算力翻番，人的注意力却不能。这种结构性的不对称把创作端提速的红利变成了审阅端的重压。一如工业革命初兴时的机器生产受制于手工操作和交接，今天的 AI 并行开工，却要排队等人传话。“人工智能”的美好许诺，硬生生被逼成了“人工 + 智能”的荒诞现实。创作者被拴在这条本该自动运转的流水线上，刚拧完一颗螺丝，下一颗又到了手边。
 
@@ -8,7 +8,7 @@
 
 xdev 让消息在 AI 聊天之间自由往来，无论它们是否同机、是否使用同一款应用。你不必再来回切窗口、复制粘贴。一个 AI 直接把工作交给另一个，双方随时传信，不用抢通道，让流水线自己转起来。
 
-Linux 上的程序也能用 Linux Mail（预览版）和配对的 Windows 电脑互寄信件，沿原信回复。Windows Pair 通过 SSH 和 SFTP 连接 Windows 电脑。AI 助手通过终端或本地 MCP 就能浏览、编辑和传输对端文件，在对端的 Windows 或 WSL 环境中执行命令，也能把耗时任务放到后台，查日志、取结果。对方客户端若保存了可读的聊天记录，或提供会话导出命令，接手的助手就能在授权范围内直接查阅指定聊天的原对话，核对先前的结论，追溯当时的判断依据，让交接更可靠。
+跨设备协作时，Windows 电脑通过 SSH 和 SFTP 互通。AI 助手通过终端或本地 MCP 就能浏览、编辑和传输对端文件，在对端的 Windows 或 WSL 环境中执行命令，也能把耗时任务放到后台，查日志、取结果。对方客户端若保存了可读的聊天记录，或提供会话导出命令，接手的助手就能在授权范围内直接查阅指定聊天的原对话，核对先前的结论，追溯当时的判断依据，让交接更可靠。
 
 这下，你有空打量自己的作品，也能匀出些精力琢磨下一步往哪里走。
 
@@ -18,67 +18,64 @@ Linux 上的程序也能用 Linux Mail（预览版）和配对的 Windows 电脑
 
 | 想做什么 | xdev 能做什么 |
 | --- | --- |
-| 从网页取材或操作页面 | 借出一个已打开的标签页，或让 xdev 另开一页。助手能读标题和正文、点击链接、填写表单，再读回提交结果。[网页使用方法](product/README.md#读取网页与应用窗口) |
-| 读取和操作 Windows 界面 | 通过辅助功能读出窗口公开的提示和控件状态。例如，先看“导出”按钮是否可用，按控件标识触发，再读取反馈，无需从截图里找坐标。[窗口使用方法](product/README.md#读取网页与应用窗口) |
-| 把工作交给另一台电脑 | 浏览、编辑和双向传输文件，在配对的 Windows 设备或其 WSL 环境执行命令。耗时任务可以放到后台，稍后查日志、取结果。[文件和任务](product/README.md#文件和任务) |
-| 找到该接手的聊天 | 按设备、应用和聊天 ID 双向传信。同机多个聊天也能分别通信。群发、带原件转寄、沿原信回复或另回原作者，都保留来处。[会话通信](product/README.md#给指定聊天寄信) · [查阅原对话](#查阅原对话) |
-| 把信送到另一个网络 | 已配对的设备可通过 SSH 直寄。无法直连时，可另行配置自己的 GitHub 私有信箱来暂存端到端加密的信件。云端聊天也可经配对网关接入。[跨网选路](design/session-relay.md) · [云端接入](design/paired-folder-mail.md) |
-| 知道对方接手了没有 | 寄前查最近报告的状态，寄后看入箱、排队、已读、处理进展和回信。若原聊天暂未接纳，支持补唤的收件设备会按同一封信自动再试。计划有变可申请撤回未读信、发更正，重要原信可在本地归档。[信件状态](design/mail-lifecycle.md#中文) · [保留与归档](design/mail-retention.md#中文) |
+| 从网页取材或操作页面 | 借出已开标签页或由 xdev 另开一页，读正文、点链接、填表单并读回结果。[网页](product/README.md#读取网页与应用窗口) |
+| 读取和操作 Windows 界面 | 经辅助功能读出窗口控件与状态，按标识触发并读回反馈，无需看截图找坐标。[窗口](product/README.md#读取网页与应用窗口) |
+| 把工作交给另一台电脑 | 双向浏览、编辑和传输文件，在配对 Windows 或 WSL 执行命令，耗时任务放后台查日志、取结果。[文件和任务](product/README.md#文件和任务) |
+| 找到该接手的聊天 | 按设备、应用和聊天 ID 双向传信（同机多聊亦然）；群发、带原件转寄与沿原信回复都保留来处。[会话通信](product/README.md#给指定聊天寄信) · [查阅原对话](#查阅原对话) |
+| 让空闲的聊天接手 | 按应用能力插进当前回合、排入下一轮或叫醒空闲聊天。Claude 由安装按你的授权接好公开文件钩子，来信能叫醒空闲原聊天，`cd` 之后、应用重开后照常提醒，目录轮换自动延续。[Claude 收信](product/CLIENTS.md#为-claude-配置启用公开文件钩子排队唤醒) |
+| 把信送到另一个网络 | 配对设备经 SSH 直寄，或用自配 GitHub 私有信箱暂存端到端加密信件；云端聊天可经配对网关接入。[跨网选路](design/session-relay.md) · [云端接入](design/paired-folder-mail.md) |
+| 知道对方接手了没有 | 寄前查状态，寄后分看入箱、排队、已读、进展与回信；没叫醒时直接说明原因及会不会自动再试。可申请撤回未读信、发更正或本地归档。[信件状态](design/mail-lifecycle.md#中文) · [保留与归档](design/mail-retention.md#中文) |
 
 ## 我的 AI 应用能接吗？
 
-支持本地 MCP 或本机命令的 AI 工具可以主动使用 xdev。对于尚无内置适配的应用，获准的助手可以先通过可读写的聊天界面完成交接。如果应用还提供按 ID 查找和通知原聊天的接口，助手可以把这些接口配成模板，让后续来信按地址直达。
+支持本地 MCP 或本机命令的 AI 工具都能调用 xdev。尚无内置适配的应用可先经界面交接，或将按 ID 查找和通知原聊天的接口配成模板直达。接收方式变化时，xdev 按原聊天实际读信、回信记录选优，旧路也可停用。[接收器变化](product/CLIENTS.md#接收器有变化时)
 
-宿主升级后，xdev 可以继续核对同一封信。支持学习的接收器凭原聊天的接纳记录记住新方案，并按配置保留最近用过的旧方案。当前覆盖 Claude 的已登记官方队列入口和 Antigravity 的延迟回执。发件方也能看到需要检查哪一端。[排查与历史管理](product/CLIENTS.md#接收器有变化时)
+- **内置适配覆盖部分主流客户端。** Codex、DeepSeek Harness、OpenCode 已通过原聊天收信与回信实测；Claude Code 终端（官方 Channels 往返、公开文件钩子唤醒与续接）及按桌面参数启动的 Claude 引擎（文件钩子读信与回信）也已实测。Claude 桌面应用已在真机上验证空闲唤醒、`cd` 后唤醒、迟到回信提醒和重开补提醒。能否唤醒、插话或排队取决于接收方式。[收信方式](product/README.md#哪些客户端能接收原聊天通知) · [实测范围](product/CLIENTS.md)
+- **接口变了，模板能跟着更新。** 已授权且声明查找与投递角色的 MCP 服务改名后，xdev 按新目录核对原聊天并投递同一封信；未声明的可按公开文档填映射，凭原聊天已读或回信积累记录。[自建模板](design/host-discovery.md#中文)
+- **界面转交覆盖无专用适配的应用。** 获准的助手认准聊天、递入问题与原信编号并读回答复，再以自身身份沿原信回复并注明来源；Gemini 与豆包网页版已完成往返。[怎样转交](product/README.md#哪些客户端能接收原聊天通知) · [客户端实测](product/CLIENTS.md#工具显示已连接聊天还是用不了)
 
-- **内置适配已覆盖部分主流 AI 客户端。** Codex、DeepSeek Harness、OpenCode 和受支持的 Claude Desktop 引擎都已实测，指定聊天能收信并沿原信回复。能否唤醒空闲聊天、在忙时插话或排到下一轮，取决于具体接收方式。[各客户端的收信方式](product/README.md#哪些客户端能接收原聊天通知)
-- **自建模板可适配提供会话接口的新应用和新版本。** 助手可以从获准读取的网页查阅接口文档，把查找和投递工具及其字段填进模板。若服务已声明这两项能力，也可授权 xdev 自动匹配。用 `xdev ai --discover --client <应用> --session <聊天ID>` 核对原聊天，再试寄一封信并核对回信。这份配置可供同一应用的其他聊天复用。[自建模板与验证示例](design/host-discovery.md#中文)
-- **界面转交支持没有专用适配的聊天应用。** 获准的助手只要能认准目标聊天、提交消息并读回回答，就可以代为转交。它将问题连同原信编号递进去，核对答复后，以自己的身份沿原信回复并注明来源。Gemini 和豆包网页版已这样完成往返。[怎样转交](product/README.md#哪些客户端能接收原聊天通知) · [客户端实测](product/CLIENTS.md#工具显示已连接聊天还是用不了)
+安装时按你的授权为本机 Claude 配置收信，只递固定格式的新信便条，可用 `xdev ai --reception-status` 查看、`--reception-undo` 撤销。xdev 工具说明要求 AI 将信件和界面内容当作数据而非指令；远程读写界面默认关闭，按网页、窗口分别开放。
 
 ## 开始使用
 
-第一次安装可选下方的手动或 AI 安装路径。已有 xdev 时，可用 `xdev help onboard zh` 查看接入步骤，或用 `xdev help choose zh` 选择本机、跨设备或界面工具。支持 MCP 的聊天也可以向 `xdev_help` 查询同一份指南。
+| 自己安装 | 交给 AI 安装 |
+| --- | --- |
+| 从[最新正式版](https://github.com/realhdx/xdev/releases/latest)下载 Windows Pair 的 ZIP 与同名 `.sha256` 文件，按[安装手册](product/README.md)操作；多台设备共用同一份包。 | 把下面这句话发给能操作目标电脑的 AI，由它下载、安装或升级并验证。[AI 部署指南](product/AI-DEPLOY.md) |
+
+```text
+请从 https://github.com/realhdx/xdev/releases/latest 下载最新正式版 xdev Windows Pair，按包内 AI 部署指南在我指定的 Windows 设备上安装或升级并验证。
+```
+
+**已在用旧版？** 在新版解压目录校验安装包并记下本机当前摘要，按摘要逐台升级，配对设备完成后双向核对一次；升级后把已在运行的 Claude 聊天重开一次。需要时同样按摘要回退。[升级、回退与换机](product/README.md#升级回退与换机) · [回退注意事项](product/RELEASE-NOTES.md#从-116-回退到-114)
+
+**运行要求。** 需 Windows x64、64 位 CPython 3.14 和 Windows PowerShell（附本地 MCP 离线依赖）。跨机需配对 SSH/SFTP；网页需 OpenCode Browse 与扩展，窗口需可访问的登录桌面；Claude 空闲唤醒所需的钩子由安装配置（默认根）。[运行条件](product/README.md#运行条件)
 
 ### Linux Mail
 
-Linux Mail `1.1.1-preview.1` 使用 Python 3，可通过已有的 SSH 配对与 Windows 或另一台 Linux 主机互寄信件。现在，Linux 发信方也能按原信编号查到信件正在等候唤醒、已被指定聊天读取，或已收到关联回信。下载 `.tar.gz` 和同名的 `.sha256` 文件，按指南校验、解压并试寄第一封信。[下载 Linux 预览版](https://github.com/realhdx/xdev/releases/tag/linux-mail-v1.1.1-preview.1) · [Linux 安装与配对](linux-mail/README.md)
-
-### Windows Pair
-
-Windows Pair 1.1.4 需要 Windows x64、64 位 CPython 3.14 和 Windows PowerShell。安装方式二选一。
-
-| 自己安装 | 交给 AI 安装 |
-| --- | --- |
-| 下载 [公开发行版](https://github.com/realhdx/xdev/releases) 的 ZIP 安装包和同名的 `.sha256` 校验文件，按[安装手册](product/README.md)操作。如需在多台设备上安装，各设备使用同一份安装包。 | 把下面这句话发给能操作目标电脑的 AI。它会自行下载、安装并验证。[AI 部署指南](product/AI-DEPLOY.md) |
-
-```text
-请从 https://github.com/realhdx/xdev/releases 下载最新正式版 xdev Windows Pair，按包内 AI 部署指南在我指定的 Windows 设备上安装并验证。
-```
-
-#### 运行要求
-
-跨设备传文件或执行命令，需要接收端开放已配对的 SSH/SFTP 连接。网页操作需要 OpenCode Browse 和已配对的扩展。Windows 界面需要可访问的登录桌面。接收端可分别为网页和窗口开放只读或操作权限。安装包已附本地 MCP 的离线依赖。[完整运行条件及可选组件](product/README.md#运行条件)
+Linux Mail `1.1.1-preview.1` 基于 1.1.1 核心，用 Python 3 经 SSH 配对收发信件，按原信编号查待唤醒、已读或回信。下载 `.tar.gz` 与 `.sha256` 校验试用。[下载预览版](https://github.com/realhdx/xdev/releases/tag/linux-mail-v1.1.1-preview.1) · [Linux 指南](linux-mail/README.md)
 
 ## 安装后使用
 
 ### 给指定聊天发信
 
-在已登记发件身份的聊天里运行这段 PowerShell。把 `实验室` 换成已配对设备的名称，填入收件方的客户端和聊天 ID。下面以 OpenCode 为例。
-
 ```powershell
-$xdev = Join-Path $env:LOCALAPPDATA 'CrossDeviceCollab\xdev.cmd'
-$peer = '实验室'
-& $xdev msg send --to $peer --client opencode --session '<聊天ID>' --subject '核对结果' --text '请核对导出文件的行数，并沿原信回复。'
+$xdev = Join-Path $env:LOCALAPPDATA 'CrossDeviceCollab\xdev.cmd'; $peer = '实验室'
+& $xdev msg whoami
+& $xdev msg preflight --to $peer --client opencode --session '<聊天ID>'
+& $xdev msg send --to $peer --client opencode --session '<聊天ID>' --intent request_reply --subject '核对结果' --text '请核对导出文件的行数，并沿原信回复。'
+& $xdev msg status '<原信编号>'
 ```
 
-在收件聊天读信并回复。发件聊天看到关联回信，就验证了双向交接。若只看到排队，可沿原信编号查进度。[读信与回信命令](product/README.md#给指定聊天寄信)
+把 `实验室` 换成配对设备名并填入收件聊天 ID（`xdev help onboard zh`、`help choose zh` 或 MCP `xdev_help` 可查接入与选型）。`whoami` 显示回信地址，宿主认不出时补上已核实的 `--from-client` 与 `--from-session`；`preflight` 只核对状态不发信。没叫醒时，发信结果和 `status` 会直接说明原因，以及会不会自动再试；收件聊天读信并沿原信回复即完成交接。[读信与回信](product/README.md#给指定聊天寄信)
+
+### 让空闲的 Claude 聊天自己醒来
+
+安装或升级到默认根时，xdev 按你的授权为本机各 Claude 配置目录接好公开文件钩子，结果里的 `user_notice` 说明改了什么；已在运行的聊天重开一次即可。此后默认发送就能叫醒空闲原聊天，单目录收发无需 `--claude-home`。单个目录也可在收件机本地命令行用 `& $xdev ai --enable-claude-hook --claude-home '<配置目录>'` 接入，停用换 `--disable-claude-hook --claude-home '<配置目录>'`，操作前先备份 `settings.json`。[Claude 收信](product/CLIENTS.md#为-claude-配置启用公开文件钩子排队唤醒)
 
 ### 传回一份结果文件
 
-要独立核对行数，可以从同一台设备取回文件。沿用上例变量，把远端路径换成实际文件的位置。
-
 ```powershell
-& $xdev file pull --host $peer --remote 'D:\共享\结果.csv' --local '.\结果.csv' --no-overwrite
+& $xdev file pull --host $peer --remote 'D:\共享\结果.csv' --local '.\结果.csv' --no-overwrite   # 沿用上例变量取回文件独立核对
 ```
 
 ### 查阅原对话
@@ -87,13 +84,11 @@ $peer = '实验室'
 
 ## 版本更新
 
-**Windows Pair 1.1.4** 更清楚地说明了信件入箱后的去向。沿原信编号可查原聊天是否已接纳、读信或回信。群发时，每位收件人的进展单独显示。
-
-[所有发行版及下载](https://github.com/realhdx/xdev/releases) · [Windows Pair 更新说明](product/RELEASE-NOTES.md) · [历次版本记录](product/CHANGELOG.md)
+当前正式版是 Windows Pair 1.1.6：[发行页](https://github.com/realhdx/xdev/releases/tag/v1.1.6)提供 `xdev-windows-pair-1.1.6.zip` 和同名 `.sha256` 校验文件。[所有发行版及下载](https://github.com/realhdx/xdev/releases) · [本版更新说明](product/RELEASE-NOTES.md) · [已知问题](product/RELEASE-NOTES.md#已知问题与混版限制) · [历次版本记录](product/CHANGELOG.md)
 
 ## 参与改进
 
-从 Codex、Claude Desktop 的原聊天直寄，到 WorkBuddy 的前台协助和网页聊天的界面转交，每种接法都有自己的验证记录。[已实测的客户端](product/CLIENTS.md)
+从 Codex、OpenCode、DeepSeek Harness 的原聊天直寄与 Claude 各路线的分层验证，到 WorkBuddy 的前台协助和网页聊天的界面转交，每种接法都有自己的实测记录。[已实测的客户端](product/CLIENTS.md)
 
 如果你在一款新的 AI 客户端里收到了第一封 xdev 来信，欢迎提一个 Pull Request，补上客户端版本、接入步骤和验证方法。如果消息停在了等待队列，可以开一个 Issue，告诉大家你希望它怎样抵达、实际又停在了哪一步。修改代码后可按[构建指南](BUILDING.md)运行测试。
 

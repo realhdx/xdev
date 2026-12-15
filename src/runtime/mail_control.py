@@ -251,9 +251,13 @@ def checked_result(result, letter_id):
     else:
         fields = {"id", "scope", "received_at", "read_at", "read_scope", "withdrawn_at", "replacement_id", "version",
                   "work_state", "work_at", "communication_intent", "reply_intent", "reply_intent_at",
-                  "reason", "revisions", "revision_of", "more_revisions", "host_placement"}
+                  "reason", "revisions", "revision_of", "more_revisions", "host_placement",
+                  "wake_source"}  # P4 (5): only sent to a sender that asked with wake_source.QUERY
         if result.keys() - (common | fields) or result.get("id") != letter_id or "status" not in result:
             raise ValueError("Unmatched lifecycle response")
+        if "wake_source" in result:
+            from src.runtime import wake_source
+            wake_source.check(result["wake_source"])
         from src.runtime import mail_lifecycle
         fields_are_scalars(result,strings=("reason","replacement_id"),integers=("version",),flags=("more_revisions",),
             times=("received_at","read_at","withdrawn_at","work_at","reply_intent_at"),

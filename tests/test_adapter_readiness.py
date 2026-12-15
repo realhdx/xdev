@@ -293,7 +293,12 @@ class ClaudeEffectiveRootTests(unittest.TestCase):
             result = claude._submit_legacy(self.root, "letter-pinned", SESSION)
         select.assert_not_called()
         self.assertEqual(marker.call_args.args[0], Path(pinned))
-        self.assertEqual((result["status"], result["claude_home"]), ("unknown", pinned))
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotIn("claude_home", result)
+        with closing_admissions(claude, self.root) as db:
+            saved, = db.execute("SELECT home FROM admissions WHERE session=? AND message_id=?",
+                                (SESSION, "letter-pinned")).fetchone()
+        self.assertEqual(saved, pinned)
 
     def test_wake_retry_checks_the_root_its_own_delivery_uses(self):
         from src.adapters import claude

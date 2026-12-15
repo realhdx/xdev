@@ -2,6 +2,24 @@
 
 **简体中文** · [English](CHANGELOG.en.md)
 
+## Windows Pair 1.1.6 · 2026-12-15
+
+1.1.4 之后的第一个公开版本。空闲的 Claude 聊天现在能被来信叫醒：xdev 用 Claude 公开的文件钩子提醒原聊天，`cd` 之后和应用重开后也照常提醒。安装或升级时，xdev 按你对安装的授权为本机 Claude 配置收信，可以查看，也可以撤销。[更新说明](RELEASE-NOTES.md) · [下载](https://github.com/realhdx/xdev/releases/tag/v1.1.6)
+
+- 默认发送也能叫醒 Claude；对 Claude 用 `--idle-only` 或 `--steer` 时改按排队寄出，并在 `delivery_mapping` 里说明。
+- 发信结果和 `msg status` 带 `recipient_wake_outcome`；`msg status` 区分实时提醒、启动补提醒和没提醒就读到。
+- 等待结束后才到的回信，会提醒等待过的聊天一次，结果记在 `late_reply`。
+- 等待结束时第一次查收件箱如果碰上临时错误，之后的本机 `msg` 命令（`msg whoami`、`msg wait` 除外）会再查，查到就提醒一次（之前的预发布构建可能让这种回信一直未读、也不提醒）；`late_reply` 新增 `reply_check_pending`、`reply_check_gave_up` 两个结果。
+- 只排进收件聊天下一轮、之后才被读到的信，`msg status` 不再报成实时叫醒（之前的预发布构建会这样报），改报 `woken: "unconfirmed"` 并写明原因。
+- 发件方状态不再说过头：只有信一到就实时提醒、聊天也及时接住，才报 `woken: true`。启动时才补提醒报 `reminded_on_next_start`，切换目录时补查到或被另一封信捎带（包括那封信已被别的路线先认领，或这次认领是给另一封信补写的信号引起的）报 `reminded_later`（都是 `false`）；提醒后很久才读、一直没读、即时接纳进当前回合后约 120 秒内没读到也没回信（例如聊天暂停）、同号重发或旧账重放及队列提升、只报已收进原聊天而没核实排在哪里、发信时聊天没在运行而之后才记下提醒，都报未确认，并写明时间。Claude 聊天（含 `claude-channel` 路线）没叫到时，结果写出启用钩子、查收件箱、按同一编号继续查等替代办法，不再只叫你在桌面应用里激活。
+- 新增只读诊断 `xdev diag claude`。安装结果带白话的 `user_notice`；`xdev ai --reception-status` 查看收信配置，`--reception-undo` 撤销。
+- 2.1.325 以外的 Claude 引擎可登记为原生管道候选；管道只递新信便条，不递正文。
+- 包含未公开的 1.1.5 的全部改动：补唤账本改用 `WAL`，多配置视图的 `hidden_profile_mail` 终止状态，输入纠错提示，MCP 目录重匹配，Channels 读信与回信工具，策略库恢复。
+
+## Windows Pair 1.1.5 · 未公开发布
+
+1.1.5 只做过本地安装，没有公开发布。它的改动都包含在 1.1.6 里，说明见 [1.1.6 更新说明](RELEASE-NOTES.md)。本地装过 1.1.5 的设备可以直接升级到 1.1.6。
+
 ## Windows Pair 1.1.4 · 2026-12-06
 
 适配历史按客户端和配置范围设有保留期与条数上限，可用 `xdev recipe list --client CLIENT` 查看。首次发信缺少身份或回址时，提示会说明如何补齐。同一封信的状态仍沿原编号核对。[接收器检查与策略](CLIENTS.md#接收器有变化时)
@@ -17,21 +35,21 @@ Claude 原聊天的 `ai --check`、回址检查和自动补唤都会核对投递
 
 ## Windows Pair 1.1.2 · 2026-12-04
 
-原聊天暂未接纳协作信时，支持的收件设备能按原信主动补唤。发送、回复和群发会分别提示实际投递状态以及下一步能做什么。[本版说明](RELEASE-NOTES.md)
+原聊天暂未接纳协作信时，支持的收件设备能按原信主动补唤。发送、回复和群发会分别提示实际投递状态以及下一步能做什么。[本版说明](https://github.com/realhdx/xdev/blob/v1.1.2/product/RELEASE-NOTES.md)
 
 ## Windows Pair 1.1.1 · 2026-11-27
 
-发信方可按原信编号查看汇总的投递状态。目标聊天已经读信时，即使某条唤醒通道此前报错，发件人仍能查到已读结果。[投递状态与升级](RELEASE-NOTES.md)
+发信方可按原信编号查看汇总的投递状态。目标聊天已经读信时，即使某条唤醒通道此前报错，发件人仍能查到已读结果。[投递状态与升级](https://github.com/realhdx/xdev/blob/v1.1.1/product/RELEASE-NOTES.md)
 
 ## Windows Pair 1.1.0 · 2026-11-22
 
-首个 1.1 正式版。新增网页及 Windows 窗口读取与操作、跨网原聊天通信、逐收件人进展，以及信件撤回与归档。[本版更新](RELEASE-NOTES.md)
+首个 1.1 正式版。新增网页及 Windows 窗口读取与操作、跨网原聊天通信、逐收件人进展，以及信件撤回与归档。[本版更新](https://github.com/realhdx/xdev/blob/v1.1.0/product/RELEASE-NOTES.md)
 
 客户端配置检查可单机执行，需要同时检验配对设备时再加 `--peer`。Copilot CLI 升级时，配置工具会核对原登记回执，保留用户调整过的工具清单。安装包新增可离线阅读的[客户端接入与验证指南](CLIENTS.md)。
 
 ## Windows Pair 1.1.0-preview.13 · 资料修订 1 · 2026-11-22
 
-解压即可离线阅读[本版功能总览](RELEASE-NOTES.md)，从网页和 Windows 窗口的读取与操作，查到跨网投递、原聊天唤醒、并行收发及归档指南。另附 WorkBuddy 插件的会话收信指引及可选的[独立浏览器试验](../examples/isolated-browser/README.md)。运行时与离线依赖沿用 preview.13；已安装该版的用户可直接使用新资料。
+解压即可离线阅读[本版功能总览](https://github.com/realhdx/xdev/blob/v1.1.0-preview.13-docs.1/product/RELEASE-NOTES.md)，从网页和 Windows 窗口的读取与操作，查到跨网投递、原聊天唤醒、并行收发及归档指南。另附 WorkBuddy 插件的会话收信指引及可选的[独立浏览器试验](../examples/isolated-browser/README.md)。运行时与离线依赖沿用 preview.13；已安装该版的用户可直接使用新资料。
 
 ## Windows Pair 1.1.0-preview.13 · 2026-11-21
 

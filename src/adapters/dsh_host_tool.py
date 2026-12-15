@@ -41,6 +41,8 @@ def main():
 if __name__ == "__main__":
     try:
         result = main()
-    except (OSError, ValueError, RuntimeError) as error:
-        result = {"ok": False, "error_code": "DSH_MAILBOX_ERROR", "error_message": str(error)}
+    except Exception:
+        # Startup may fail before the installed dispatcher's modules are importable.
+        result = {"ok": False, "error_code": "DSH_MAILBOX_ERROR",
+                  "error_message": "The DSH mailbox could not complete the request. Check its local setup and arguments."}
     print(json.dumps(result, ensure_ascii=False), flush=True)

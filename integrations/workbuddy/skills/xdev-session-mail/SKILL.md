@@ -13,12 +13,12 @@ description: WorkBuddy 收到 xdev 通知、要给指定聊天交接工作，或
 
 缺少身份时，用本聊天的 `xdev_channel_status` 核对绑定。仅当客户端为 `workbuddy` 且本聊天 ID 与收件人一致时，追加 `["--as-client","workbuddy","--as-session","SESSION_ID"]`。需要答复时沿原信回，纯回执无需再唤醒对方。
 
-若报 `expected array of strings`，更正一次。仍失败时保留宿主的单次授权，在 PowerShell 核对原 ID。仅执行尚需的读信或回信，回信重试沿用同一 `REPLY_ID`。
+若报 `expected array of strings`，更正一次。仍失败时保留宿主的单次授权，在 PowerShell 核对原 ID。仅执行尚需的读信或回信，回信重试沿用同一 `REPLY_ID`。经 `xdev.cmd`（cmd.exe）不要内联传多行或含引号、`%` 的正文：先把答复存成 UTF-8 文件（Windows PowerShell 5.1 用 `Set-Content -Encoding utf8`），`REPLY_FILE` 填它的完整路径；`xdev_msg` 可直接传多行 `--text`。
 
 ```powershell
 $xdev = Join-Path $env:LOCALAPPDATA 'CrossDeviceCollab\xdev.cmd'
 & $xdev msg read MESSAGE_ID --as-client workbuddy --as-session SESSION_ID
-& $xdev msg reply MESSAGE_ID --text '答复正文' --id REPLY_ID --from-client workbuddy --from-session SESSION_ID
+& $xdev msg reply MESSAGE_ID --text-file REPLY_FILE --id REPLY_ID --from-client workbuddy --from-session SESSION_ID
 ```
 
 主动联系时核对设备、客户端和原聊天，写短主题。`msg status ID` 可区分入箱、排队、已读和关联回信；需要接手却仍待唤醒时，沿同号查看补唤或接收器检查结果。

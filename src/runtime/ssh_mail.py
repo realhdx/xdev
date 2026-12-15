@@ -40,15 +40,48 @@ def _notify(root, devices, peer, notice):
     recovery = session_relay._schedule_recovery(root, "ssh-mail", peer, notice, result)
     receipt = result.get("delivery_receipt", {})
     if receipt.get("scope", "unknown") == "unknown":
+        from src.runtime import wake_recovery
         public = recipe_guidance.signal(result.get("recipe_feedback"))
         details = {"recipe_feedback": public} if public else {}
-        if result.get("status") in {"requires_activation", "requires_receiver_binding", "deferred_in_inbox"}:
-            response = {"ok": False, "status": result["status"], **details}
-            if recovery.get("scheduled") or recovery["status"] == "unverified":
+        for field in ("diagnostic_code", "error_code", "listener_state", "static_reason"):
+            if result.get(field) is not None:
+                details[field] = result[field]
+        static_wake = ({"scheduled": False, "static": True, "parked": bool(recovery.get("parked")),
+                        "static_reason": recovery.get("static_reason"), "worker": "no_work"}
+                       if recovery.get("static") else None)
+        backlog_wake = ({"scheduled": bool(recovery.get("scheduled")), "hook_backlog": True,
+                         **({"worker": recovery["worker"]} if recovery.get("worker") else {})}
+                        if recovery.get("hook_backlog") else None)
+        if (result.get("outcome") == "not_submitted" and result.get("ok") is not True
+                and not any(result.get(k) is True for k in wake_recovery.WRITE_EVIDENCE)
+                and result.get("status") in {"unsupported_notice", "unsupported", "target_mismatch",
+                                             "address_mismatch", "binding_unverified"}):
+            response = {"ok": False, "status": result["status"], "outcome": "not_submitted", **details}
+            if static_wake:
+                response["wake_recovery"] = static_wake
+            elif backlog_wake:
+                response["wake_recovery"] = backlog_wake
+            elif recovery.get("status") == "unverified":
                 response["wake_recovery"] = recovery
             return response
-        response = {"ok": False, "status": "unknown", "outcome": "unknown", **details}
-        if recovery.get("scheduled"):
+        if result.get("status") in {"requires_activation", "requires_receiver_binding", "deferred_in_inbox"}:
+            response = {"ok": False, "status": result["status"], **details}
+            if result.get("outcome") == "unknown" or any(result.get(k) is True for k in wake_recovery.WRITE_EVIDENCE):
+                response["outcome"] = "unknown"
+            if static_wake:
+                response["wake_recovery"] = static_wake
+            elif backlog_wake:
+                response["wake_recovery"] = backlog_wake
+            elif recovery.get("scheduled") or recovery["status"] == "unverified":
+                response["wake_recovery"] = recovery
+            return response
+        out_val = "not_submitted" if result.get("outcome") == "not_submitted" and not any(
+            result.get(k) is True for k in wake_recovery.WRITE_EVIDENCE
+        ) else "unknown"
+        response = {"ok": False, "status": "unknown", "outcome": out_val, **details}
+        if static_wake:
+            response["wake_recovery"] = static_wake
+        elif recovery.get("scheduled") or recovery.get("status") == "unverified":
             response["wake_recovery"] = recovery
         return response
     # Return only observations matched by the adapter's acceptance rules. Do

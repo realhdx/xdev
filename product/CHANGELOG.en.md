@@ -2,6 +2,24 @@
 
 [简体中文](CHANGELOG.md) · **English**
 
+## Windows Pair 1.1.6 · 2026-12-15
+
+The first public release after 1.1.4. Idle Claude chats can now be woken by new mail: xdev reminds the original chat through Claude's documented file hooks, including after a `cd` and after the app is reopened. When you install or upgrade, xdev uses your authorization of the installation to set up mail reception for local Claude profiles; you can review it and undo it. [Release notes](RELEASE-NOTES.en.md) · [Download](https://github.com/realhdx/xdev/releases/tag/v1.1.6)
+
+- A plain send can wake Claude; for Claude, `--idle-only` and `--steer` are sent as queued mail, as `delivery_mapping` explains.
+- The send result and `msg status` carry `recipient_wake_outcome`; `msg status` tells apart a realtime reminder, a reminder at the next start and a read without a reminder.
+- A reply that arrives after the wait reminds the waiting chat once; the outcome is recorded in `late_reply`.
+- If the first mailbox check at the end of a wait hits a temporary error, later local `msg` commands (other than `msg whoami` and `msg wait`) check again and remind once if the reply is there (earlier pre-release builds could leave such a reply unread with no reminder); `late_reply` gains the outcomes `reply_check_pending` and `reply_check_gave_up`.
+- A letter only queued for the recipient's next turn and read later is no longer reported by `msg status` as a realtime wake (as earlier pre-release builds did); it reports `woken: "unconfirmed"` with the reason.
+- The sender's status no longer over-claims: `woken: true` only when the chat was reminded in real time as the letter arrived and took it up in time. A reminder only at the chat's start reports `reminded_on_next_start`, one found at a directory change or carried along by another letter (also one another route took first, or claimed by a signal written for another letter) `reminded_later` (both `false`); a read long after the reminder, a letter still unread, an immediate admission into the current turn not read or answered within about 120 seconds (for example while the chat is paused), same-ID resends, cached replays or queue promotions, an entry that reported only that the letter was taken into the original chat without verifying where, or a reminder recorded after a letter sent while the chat was not running, are unconfirmed, with the times. When a Claude chat (including via `claude-channel`) was not reached, the result names alternatives (enable the hook, check the inbox, keep checking the same ID) instead of only asking you to activate the chat in the desktop app.
+- New read-only diagnostics with `xdev diag claude`. The install result carries a plain-language `user_notice`; `xdev ai --reception-status` shows the reception setup and `--reception-undo` undoes it.
+- Claude engines other than 2.1.325 can be registered as native pipe candidates; the pipe carries only a new-mail note, never the letter text.
+- Includes every change of the unpublished 1.1.5: the wake ledger uses `WAL`, the terminal `hidden_profile_mail` status for multi-profile views, input-error hints, MCP catalog rematching, Channels read and reply tools, and policy database recovery.
+
+## Windows Pair 1.1.5 · Not published
+
+Version 1.1.5 was only installed locally and was never published. All of its changes are part of 1.1.6; see the [1.1.6 release notes](RELEASE-NOTES.en.md). Devices that installed 1.1.5 locally can upgrade straight to 1.1.6.
+
 ## Windows Pair 1.1.4 · 2026-12-06
 
 Learned preferences have age and count limits per client and configuration scope. Inspect them with `xdev recipe list --client CLIENT`. First-letter guidance now covers missing sender identity and return addresses together. Delivery checks continue to use the original letter ID. [Receiver checks and policies](CLIENTS.en.md#when-a-receiver-changes)
@@ -17,21 +35,21 @@ For Claude, `ai --check`, return-address checks and wake recovery respect the re
 
 ## Windows Pair 1.1.2 · 2026-12-04
 
-Supported recipients can wake the original chat in the background after a definite missed handoff. Sends, replies and group copies report what reached its destination and what can happen next. [Release notes](RELEASE-NOTES.en.md)
+Supported recipients can wake the original chat in the background after a definite missed handoff. Sends, replies and group copies report what reached its destination and what can happen next. [Release notes](https://github.com/realhdx/xdev/blob/v1.1.2/product/RELEASE-NOTES.en.md)
 
 ## Windows Pair 1.1.1 · 2026-11-27
 
-Senders can check delivery across routes using the original letter ID. A read by the addressed chat remains visible even if an earlier wake-up attempt failed. [Delivery status and upgrading](RELEASE-NOTES.en.md)
+Senders can check delivery across routes using the original letter ID. A read by the addressed chat remains visible even if an earlier wake-up attempt failed. [Delivery status and upgrading](https://github.com/realhdx/xdev/blob/v1.1.1/product/RELEASE-NOTES.en.md)
 
 ## Windows Pair 1.1.0 · 2026-11-22
 
-The first stable 1.1 release adds web and Windows controls, delivery to existing chats across networks, per-recipient progress, recall and archiving. [Release notes](RELEASE-NOTES.en.md)
+The first stable 1.1 release adds web and Windows controls, delivery to existing chats across networks, per-recipient progress, recall and archiving. [Release notes](https://github.com/realhdx/xdev/blob/v1.1.0/product/RELEASE-NOTES.en.md)
 
 Client configuration checks now run locally by default. Pass `--peer` to check a paired device as well. The Copilot CLI configuration helper checks the registration receipt before updating the tool list and preserves user changes. The kit includes an offline [AI client setup and verification guide](CLIENTS.en.md).
 
 ## Windows Pair 1.1.0-preview.13 · Documentation revision 1 · 2026-11-22
 
-Open the [release overview](RELEASE-NOTES.en.md) offline after extracting the ZIP. It links to guides for working with pages and Windows controls, delivering mail across networks, waking an original chat, following concurrent exchanges and archiving mail. The kit also includes the WorkBuddy plugin’s chat-mail instructions and an optional [isolated browser experiment](../examples/isolated-browser/README.md). It uses the same runtime and offline dependencies as preview.13. Existing installations can use the new guides immediately.
+Open the [release overview](https://github.com/realhdx/xdev/blob/v1.1.0-preview.13-docs.1/product/RELEASE-NOTES.en.md) offline after extracting the ZIP. It links to guides for working with pages and Windows controls, delivering mail across networks, waking an original chat, following concurrent exchanges and archiving mail. The kit also includes the WorkBuddy plugin’s chat-mail instructions and an optional [isolated browser experiment](../examples/isolated-browser/README.md). It uses the same runtime and offline dependencies as preview.13. Existing installations can use the new guides immediately.
 
 ## Windows Pair 1.1.0-preview.13 · 2026-11-21
 

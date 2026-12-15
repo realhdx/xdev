@@ -486,11 +486,11 @@ def policy(root, package, keep_days=None, max_bytes=None, limit=25, *, apply=Fal
         for identifier in chosen:
             try:
                 record(root, identifier, "archive", package, processed_only=True)
-            except ValueError as exc:
+            except ValueError:
                 return {
                     "status": "partial",
                     "completed": done,
-                    "error": str(exc),
+                    "error": "Archiving could not complete. Check the local mailbox and archive before retrying.",
                     "after": usage(root),
                 }
             done.append(identifier)

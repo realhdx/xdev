@@ -282,6 +282,108 @@ class ReplyDeliveryModeSamples(unittest.TestCase):
         self.assertEqual(self.stored(sent["id"]), before)
         self.assertEqual(self.notify.call_count, count)
 
+    def test_prior_duplicate_or_read_cannot_hide_a_rejected_reply_change(self):
+        self.send(A, ("claude", CHANNEL[1]), "--queue", id="retry-in")
+        self.notify.side_effect = None
+        self.notify.return_value = {"ok": False, "status": "requires_activation", "send_attempted": False}
+        sent = self.bound_channel_reply("retry-in")
+        identifier = sent["id"]
+        for read in (False, True):
+            if read:
+                result = self.cli("msg", "read", identifier, "--as-client", A[0], "--as-session", A[1])
+                self.assertTrue(result["ok"], result)
+            good = self.bound_channel_reply("retry-in")
+            self.assertTrue(good["ok"], good)
+            self.assertEqual(good["inbox_status"], "duplicate")
+            self.assertEqual(good["status"], "read" if read else "pending_wake")
+            wakes = self.notify.call_count
+            stored = self.stored(identifier)
+            for flags in (("--one-way",), ("--return-client", "claude", "--return-session", CHANNEL[1])):
+                with self.subTest(read=read, flags=flags):
+                    failed = self.bound_channel_reply("retry-in", *flags)
+                    self.assertFalse(failed["ok"], failed)
+                    self.assertEqual((failed["id"], failed["status"], failed["error_code"]),
+                                     (identifier, "letter_id_conflict", "MESSAGE_ID_CONFLICT"))
+                    self.assertIn("msg status " + identifier, failed["error_message"])
+                    self.assertIn("--id", failed["error_message"])
+                    self.assertNotIn("recipient_wake", failed)
+                    self.assertEqual(self.stored(identifier), stored)
+                    self.assertEqual(self.notify.call_count, wakes)
+
+    def test_remote_reply_revalidates_envelope_before_reusing_carrier_receipt(self):
+        (self.root / "config.json").write_text(json.dumps({"device": DEVICE, "peers": {"peer": {}}}))
+        sender = {**_endpoint(A), "device": "peer"}
+        target = _endpoint(("claude", CHANNEL[1]))
+        messages.handle(self.root, "deliver", {"id": "remote-in", "from": "peer", "to": DEVICE, "text": "Question",
+                        "sender_endpoint": sender, "sender_identity_source": "explicit", "reply_endpoint": sender,
+                        "recipient_endpoint": {**target, "delivery": "queue"}, "recipient_identity": target,
+                        "envelope_version": 2})
+        with patch("src.runtime.github_mail.publish", return_value={"ok": True, "status": "queue_acknowledged"}) as publish, \
+                patch.object(contact, "observe", return_value={}), \
+                patch.object(contact, "status_checks", return_value=(None, None)):
+            sent = self.bound_channel_reply("remote-in", "--transport", "github")
+            self.assertTrue(sent["ok"], sent)
+            duplicate = self.bound_channel_reply("remote-in", "--transport", "github")
+            self.assertTrue(duplicate["route_reused"], duplicate)
+            for option in (("--one-way",), ("--return-client", "claude", "--return-session", CHANNEL[1])):
+                failure = self.bound_channel_reply("remote-in", "--transport", "github", *option)
+                self.assertEqual((failure["ok"], failure["id"], failure["error_code"]),
+                                 (False, sent["id"], "MESSAGE_ID_CONFLICT"))
+                self.assertEqual(failure["inbox_status"], "not_attempted")
+                self.assertIn("msg status " + sent["id"], failure["error_message"])
+            self.assertTrue(self.bound_channel_reply("remote-in", "--transport", "github")["route_reused"])
+            publish.assert_called_once()
+
+    def test_conflict_notice_never_echoes_an_invalid_identifier(self):
+        for kind in ("content", "intent", "outgoing"):
+            text = str(messages.conflicting_letter_id("private/path", kind))
+            self.assertIn("msg status <original-id>", text)
+            self.assertNotIn("private/path", text)
+
+    def test_definite_rejection_from_older_receiver_keeps_its_failed_state(self):
+        self.send(A, ("claude", CHANNEL[1]), "--queue", id="old-receiver-in")
+        first = self.bound_channel_reply("old-receiver-in")
+        self.assertTrue(self.bound_channel_reply("old-receiver-in")["ok"])
+        wakes = self.notify.call_count
+        with patch.object(main, "_error", return_value={"ok": False, "error_code": "ValueError",
+                                                        "error_message": "The recipient rejected this letter."}):
+            failed = self.bound_channel_reply("old-receiver-in", "--one-way")
+        self.assertFalse(failed["ok"])
+        self.assertEqual((failed["id"], failed["status"], failed["delivery"]["state"]),
+                         (first["id"], "inbox_failed", "failed"))
+        self.assertEqual(self.notify.call_count, wakes)
+
+    def test_receiver_rejection_survives_cached_route_and_preserves_original(self):
+        peer = self.root / "peer"
+        peer.mkdir()
+        (peer / "config.json").write_text(json.dumps({"device": "peer", "peers": {DEVICE: {}}}))
+        (self.root / "config.json").write_text(json.dumps({"device": DEVICE, "peers": {"peer": {}}}))
+        identifier = "previous-reply"
+        messages.handle(peer, "deliver", {"id": identifier, "from": DEVICE, "to": "peer", "text": "Old letter"})
+
+        def peer_request(target, frame, timeout, **kwargs):
+            self.assertEqual((target, frame["service"], frame["action"]), ("peer", "msg", "deliver"))
+            try:
+                return main._request(peer, "msg", "deliver", frame["payload"])
+            except messages.MessageIdConflict as exc:
+                return main._error(exc)
+
+        with patch("src.runtime.transport.peer_request", side_effect=peer_request) as rpc, \
+                patch.object(contact, "observe", return_value={}):
+            for cached in (False, True):
+                failed = self.cli("msg", "send", "--to", "peer", "--client", A[0], "--session", A[1],
+                                  "--from-client", B[0], "--from-session", B[1], "--text", "Changed",
+                                  "--transport", "direct", "--id", identifier)
+                self.assertFalse(failed["ok"], failed)
+                self.assertEqual(failed["id"], identifier)
+                self.assertEqual(failed["error_code"], "MESSAGE_ID_CONFLICT")
+                self.assertEqual(failed["delivery"]["state"], "failed")
+                self.assertEqual(failed.get("route_reused", False), cached)
+                self.assertIn("msg status " + identifier, failed["error_message"])
+            rpc.assert_called_once()
+            self.notify.assert_not_called()
+        self.assertEqual(messages.handle(peer, "wait", {"id": identifier, "timeout": 0})["message"]["text"], "Old letter")
+
     def test_changed_group_reply_return_keeps_existing_per_recipient_copies(self):
         sent = self.send(A, ("claude", CHANNEL[1]), "--queue", "--also", DEVICE, C[0], C[1], id="group-in")
         original = next(copy["id"] for copy in sent["deliveries"] if copy["session"] == CHANNEL[1])

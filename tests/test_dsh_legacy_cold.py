@@ -65,7 +65,9 @@ class LegacyColdTests(unittest.TestCase):
         self.failure = False
         self.inspect = self.inactive
         self.calls.clear()
-        self.assertEqual(self.submit()["status"], "admitted")
+        # R06: the first attempt's result is unknown, so a replay under the same call id may only confirm an earlier
+        # admission; reporting it as a fresh one would restart the take-up window.
+        self.assertEqual(self.submit()["status"], "already_admitted")
         self.assertEqual(self.calls, [first_notify])
 
     def test_ambiguous_unknown_or_unconfirmed_static_state_never_triggers_resolution(self):

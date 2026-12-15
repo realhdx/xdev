@@ -1,6 +1,8 @@
 """Recipient-owned observations and changes to an already addressed, immutable mail identity."""
 import hashlib
 import json
+from pathlib import Path
+import sqlite3
 import unicodedata
 
 from src.runtime import messages, transport
@@ -31,10 +33,16 @@ def _schema(db):
 
 
 def _snapshot(db, row, root, receiver):
-    work = db.execute("SELECT * FROM mail_observations WHERE id=?", (row["id"],)).fetchone()
-    links = db.execute("SELECT revision,operation,at FROM mail_revisions WHERE original=? ORDER BY rowid",
-                       (row["id"],)).fetchall()
-    parent = db.execute("SELECT original,operation,at FROM mail_revisions WHERE revision=?", (row["id"],)).fetchone()
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    work = (db.execute("SELECT * FROM mail_observations WHERE id=?", (row["id"],)).fetchone()
+            if "mail_observations" in tables else None)
+    if "mail_revisions" in tables:
+        links = db.execute("SELECT revision,operation,at FROM mail_revisions WHERE original=? ORDER BY rowid",
+                           (row["id"],)).fetchall()
+        parent = db.execute("SELECT original,operation,at FROM mail_revisions WHERE revision=?", (row["id"],)).fetchone()
+    else:
+        links = []
+        parent = None
     read_scope = None
     if row["read_at"]:
         if row["read_by_endpoint"] is None:
@@ -112,6 +120,47 @@ def apply(root, payload, *, authenticated_peer=None, expected_target=None):
             return denied
     if not actor or not devices.same(actor["device"], origin):
         return denied
+    if op == "status":
+        if not (Path(root) / "state" / "messages.sqlite3").is_file():
+            return denied
+        with messages._database(root, write=False) as db:
+            row = messages._stored_message(db, ident)
+            author, receiver = _participants(row, root)
+            if not author or not receiver or not devices.same(receiver["device"], devices.node):
+                return denied
+            if expected_target is not None and not messages.matches_participant(
+                    receiver, messages.normalize_participant(expected_target), exact=True, root=root):
+                return denied
+            is_author = messages.matches_participant(actor, author, exact=True, root=root)
+            is_receiver = messages.matches_participant(actor, receiver, exact=True, root=root)
+            if not (is_author or is_receiver):
+                return denied
+            current = _snapshot(db, row, root, receiver)
+            row_seq, row_received = row["seq"], row["received_at"]
+        from src.runtime import wake_source  # P4 (5): a sender that knows this marker also gets wake_source
+        if payload.get("operation_id") in wake_source.QUERIES:
+            # R06: v2 carries each announcement's cause; an older (v1) sender gets the conservative v1 keys only.
+            facts = wake_source.local_facts(root, receiver, row_seq,
+                                            version=2 if payload.get("operation_id") == wake_source.QUERY_V2 else 1,
+                                            read_at=(current.get("read_at")
+                                                     if current.get("read_scope") == "session" else None),
+                                            received_at=current.get("received_at") or row_received,
+                                            identifier=ident)
+            if facts:
+                current["wake_source"] = facts
+        if payload.get("operation_id") in (HOST_PLACEMENT_QUERY, *wake_source.QUERIES):
+            from src.adapters import mail_arrival
+            from src.runtime import wake_recovery
+            placement = wake_recovery.observation(root, ident).get("placement")
+            if placement is None:
+                try:
+                    if mail_arrival.host_accepted(root, row_seq, ident, row_received):
+                        placement = "original_session"
+                except (OSError, ValueError, sqlite3.Error):
+                    pass  # optional hint; a busy github-mail ledger must not fail status (R9C-3)
+            if placement in {"current_turn", "original_session", "next_turn"}:
+                current["host_placement"] = placement
+        return current
     with messages._database(root) as db:
         db.execute("BEGIN IMMEDIATE")
         _schema(db)
@@ -124,20 +173,10 @@ def apply(root, payload, *, authenticated_peer=None, expected_target=None):
             return denied
         is_author = messages.matches_participant(actor, author, exact=True, root=root)
         is_receiver = messages.matches_participant(actor, receiver, exact=True, root=root)
-        allowed = {"status": is_author or is_receiver, "progress": is_receiver}
+        allowed = {"progress": is_receiver}
         if not allowed.get(op, is_author):
             return denied
         current = _snapshot(db, row, root, receiver)
-        if op == "status":
-            if payload.get("operation_id") == HOST_PLACEMENT_QUERY:
-                from src.adapters import mail_arrival
-                from src.runtime import wake_recovery
-                placement = wake_recovery.observation(root, ident).get("placement")
-                if placement is None and mail_arrival.host_accepted(root, row["seq"], ident, row["received_at"]):
-                    placement = "original_session"
-                if placement in {"current_turn", "original_session", "next_turn"}:
-                    current["host_placement"] = placement
-            return current
         opid = payload.get("operation_id")
         if opid:
             digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

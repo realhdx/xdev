@@ -6,6 +6,10 @@
 
 Windows Pair 1.1.1 起，发信、回信和 `xdev msg status <原信编号>` 都返回 `delivery`。其中 `state` 汇总这封信在各通道的进展，`evidence` 列出判断依据。中继已接单是 `submitted`，已入收件箱、待会话接纳是 `pending_wake`，宿主排队和接纳分别是 `queued` 和 `accepted`。指定聊天已读显示 `read`，沿原信收到答复显示 `replied`。投递结果不明时显示 `unknown`，有明确拒收或未发出证据时显示 `failed`。按 `retry` 行动：`check_same_id` 表示查原编号，`retry_same_id` 才表示可用原编号重试，`never` 表示无需重发。群信的每个收件人各有一个副本编号。
 
+发件方查看原信状态时，`expected_change` 说明接下来哪种证据值得关注。例如，`wake_attempt` 表示接收端登记了补唤，`linked_reply` 表示可留意沿原信返回的答复。单向告知已读时显示 `none_required`。这个字段按现有证据计算，不预测到达时间，也不会启动定时查询。
+
+宿主已确认发信聊天的身份，且本地记录显示它发给同一目标聊天的旧信中至少有一封仍在等已读或回信、并要求回复或行动（`request_*` 或未标意向）或唤醒受阻、待补唤时，发信入口可以提示查原信；自最早一封未结旧信起算有 120 秒宽限。只积压告知或邀请类旧信时另行计数，24 小时内最多记一次。不同聊天的往来分别判断。收到提示后，仍由发件方决定继续发、撤回已过时的信，或沿原编号查进展。
+
 寄出一份工作请求前，先看**具体收件聊天**能提供什么状态。同一台电脑上的另一个聊天可能仍然空闲。收件方可以声明忙碌、维护或配额受限，并给声明设有效期。结果中保留信息来源、观测时间和有效期；读不到的状态显示未知。静默本身不能说明欠费、离线、拒绝合作或已经完成。
 
 ```powershell
@@ -67,9 +71,25 @@ py -3.14 deploy/mail-retention.py github-status
 
 更多命令和空间指标见[留存手册](mail-retention.md)。
 
+### 接收器诊断与补唤
+
+对已入箱而尚待唤醒的信件，`follow_up.wake_action` 汇总原编号的下一步。
+
+| `state` | 如何处理 |
+| --- | --- |
+| `recovery_scheduled` | 接收端登记过补唤。结合 `wake_retry` 查看观测时间和执行器状态。例如 `worker_unconfirmed` 表示执行器尚未证实运行。 |
+| `stopped` | 此次尝试已停止，`reason` 给出具体原因，如补唤窗口已过。原信仍可按编号查询。 |
+| `check_same_id` | 提交或远端执行情况还不确定。保留原信，按同号查询，避免唤醒两次。 |
+
+跨设备的 v1 签名投递回执保持原有正文格式。接收器能解释未接纳原因时，在回执主题 `xdev delivery report` 后附加一个固定英文标签。签名、配对端点、原信编号和回执状态均须核对，接纳或已读仍各需独立证据。SSH 的 `ai notify` 可携带相同的 `recipe_feedback`，仅包含 `reason` 与 `can_retry_after_check`。后者表示接收端核实条件后可续办，发信方仍应先查原编号。旧端可以照常读取回执，遇到未识别的标签保留原有状态。标签对照见下表。
+
 ## English
 
 Starting with Windows Pair 1.1.1, sending, replying and running `xdev msg status <letter-id>` all return a `delivery` summary. Its `state` reflects the strongest evidence for that copy across routes. `submitted` means a carrier took the letter. `pending_wake` means it reached the mailbox. `queued` and `accepted` describe host placement. `read` confirms that the addressed chat read it, and `replied` confirms a reply to this letter. An uncertain outcome is `unknown`; a confirmed rejection or failure to submit is `failed`. Follow `retry`: look up the original ID for `check_same_id`, retry with that ID only for `retry_same_id`, and leave the letter alone for `never`. Group letters have a separate copy ID for each recipient.
+
+When the sender checks a letter by ID, `expected_change` names the next useful evidence. For example, `wake_attempt` means a recovery attempt was scheduled, and `linked_reply` means to look for a reply to this letter. A one-way notice that has been read returns `none_required`. The field is calculated from existing evidence and starts no polling or timers.
+
+When the host identifies the sending chat and local records show at least one earlier letter to the same chat with no confirmed read or reply that asks for a reply or action (`request_*` or no intent) or whose wake is blocked or awaiting recovery, sending can surface the earlier letters after a 120-second grace period counted from the earliest open letter. A backlog of only inform or invite letters is counted separately, at most once in 24 hours. Each pair of chats is checked separately. The sender decides whether to proceed, recall obsolete mail, or check an earlier letter by ID.
 
 Check the **addressed chat** with `msg preflight` before deciding whether to send. Sending, forwarding and replying also consult known recipient status. An availability declaration belongs to the chat that made it and expires. A host observation carries a timestamp. Over GitHub an explicit check can request a silent refresh; ordinary sends use the available evidence. Silence alone cannot establish a billing issue, refusal or completion.
 
@@ -90,3 +110,22 @@ Each letter identifies its sender, recipient and return chat. Concurrent exchang
 The peer's timestamp is preserved. xdev uses the local start of the corresponding inquiry to bound the age of its observation, even when the devices' clocks differ. A newly received response can already be stale after a long transit.
 
 [Retention commands and storage metrics](mail-retention.md)
+
+### Receiver diagnostics and wake recovery
+
+For a letter still awaiting chat admission, `follow_up.wake_action` summarizes what the sender can do. `recovery_scheduled` records a recipient retry. Check its observation time and worker state under `wake_retry`. `stopped` carries a reason such as an expired recovery window. `check_same_id` asks the sender to look up the existing letter while host admission remains uncertain. An earlier schedule on a different device retains the time it was reported.
+
+The signed v1 delivery report keeps its original body format. On an unconfirmed placement, a recipient can add a fixed diagnostic label to the subject `xdev delivery report`. Verify the report against the paired endpoints, original letter ID and applicable status before using the label. The SSH `ai notify` response can carry the equivalent `recipe_feedback` with only `reason` and `can_retry_after_check`. The latter describes a recipient-side check before resuming. Neither a tag nor that flag proves admission or reading. Older clients can consume the original report and ignore unfamiliar labels.
+
+| Signed subject suffix / 回执主题后缀 | `reason` | `can_retry_after_check` |
+| --- | --- | --- |
+| Check receiver registration | `receiver_not_registered` | `false` |
+| Check receiver registration before resuming | `receiver_not_registered` | `true` |
+| Check the host receiver contract | `host_contract_changed` | `false` |
+| Check the host receiver contract before resuming | `host_contract_changed` | `true` |
+| Verify the receiver profile | `profile_unverified` | `false` |
+| Verify the receiver profile before resuming | `profile_unverified` | `true` |
+| Check the local receiver policy before resuming | `recipe_policy_unverified` | `true` |
+| Check supported delivery modes | `placement_not_supported` | `false` |
+| Check the original host receipt | `exact_receipt_pending` | `false` |
+| Inspect the receiver and the last host receipt | `unclassified_receiver` | `false` |

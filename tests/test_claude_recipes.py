@@ -2,6 +2,7 @@ import asyncio
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -56,6 +57,73 @@ class ClaudeRecipeTests(unittest.TestCase):
                        policy="permanent")
         self.assertEqual(recipes.manage(self.root, "claude", scope=claude.RECIPE_SCOPE,
                          action="retire", label=claude.BASELINE_RECIPE)["status"], "retired")
+
+    def test_late_official_channel_receipt_trains_only_the_original_family(self):
+        from src.adapters import claude_profile
+        first, second = "profile-" + "a" * 24, "profile-" + "b" * 24
+        item = self.deliver("family-proof")
+        with patch.object(claude_profile, "lookup", return_value={**self.host, "scope": first}) as profile:
+            posted = sessions.notify(self.root, item)
+            receipt = official_channel._receipt(self.root, "claude", CHAT, item["id"])
+            path = self.channel.directory / "requests" / (receipt["notice_id"] + ".json")
+            self.assertEqual(json.loads(path.read_bytes())["recipe_scope"], first, posted)
+            self.legacy.assert_not_called()
+            profile.return_value = {**self.host, "scope": second}
+            self.assertEqual(claude.original_recipe_scope(self.root, CHAT, item["id"]), first)
+            official_channel._atomic(self.channel.directory / "responses" / path.name,
+                                     {**receipt, "state": "transport_written"})
+            asyncio.run(self.channel.tool("xdev_channel_receipt", {"message_id": item["id"]}))
+            scopes = recipes.list_scopes(self.root, client="claude")["scopes"]
+            self.assertEqual([entry["scope"] for entry in scopes], [first])
+            self.assertEqual(claude.recipe_route_states(self.root, CHAT)["scope"], second)
+
+    def test_new_process_same_chat_can_read_without_claiming_old_channel_admission(self):
+        from src.adapters import claude_profile
+        family_a, family_b = "profile-" + "a" * 24, "profile-" + "b" * 24
+        with patch.object(claude_profile, "lookup", return_value={**self.host, "scope": family_a}) as profile:
+            cases = []
+            for tool, legacy in (("xdev_channel_receipt",False), ("xdev_channel_msg",False),
+                                 ("xdev_channel_read",False), ("xdev_channel_read",True)):
+                identifier = "same-chat-" + tool + ("-old" if legacy else "")
+                item = self.deliver(identifier)
+                sessions.notify(self.root, item)
+                receipt = official_channel._receipt(self.root, "claude", CHAT, identifier)
+                request = self.channel.directory / "requests" / (receipt["notice_id"] + ".json")
+                stored = official_channel._read(request)
+                self.assertEqual(stored["recipe_scope"], family_a)
+                if legacy:
+                    # Earlier direct Channels requests stored only the MCP server PID and birth.
+                    for key in ("host_instance", "recipe_instance", "recipe_policy", "recipe_scope"):
+                        stored.pop(key, None)
+                    official_channel._atomic(request, stored)
+                response = self.channel.directory / "responses" / request.name
+                official_channel._atomic(response, {**receipt, "state":"transport_written"})
+                cases.append((tool, identifier, response))
+            # All three notices were written by A. B later resumes the same UUID.
+            host_b = {"engine_pid":202, "engine_start":7654321}
+            profile.return_value = {**host_b, "scope":family_b}
+            with patch.object(official_channel, "_own_host", return_value=host_b):
+                bound = official_channel.register_hook(self.root, "claude", {"hook_event_name":"SessionStart","session_id":CHAT})
+                self.assertEqual(bound["status"], "bound")
+            for tool, identifier, response in cases:
+                with (self.subTest(tool=tool), patch.object(official_channel, "_own_host", return_value=host_b),
+                      patch.object(os, "getpid", return_value=42424242)):
+                    channel_b = official_channel.Channel(self.root, "claude")
+                    if tool != "xdev_channel_read":
+                        channel_b.publish_receiver(channel_b.binding())
+                    else:
+                        self.assertIsNone(channel_b.published)
+                    args = {"action":"read","arguments":[identifier]} if tool == "xdev_channel_msg" else {"message_id":identifier}
+                    result = asyncio.run(channel_b.tool(tool, args))
+                    if tool != "xdev_channel_receipt":
+                        self.assertEqual(result["status"], "read", result)
+                        row = messages.handle(self.root, "wait", {"id":identifier,"timeout":0})["message"]
+                        self.assertEqual(row["read_by_endpoint"]["session"], CHAT)
+                    if tool == "xdev_channel_receipt" and result.get("ok"):
+                        self.assertEqual(result.get("channel_admission"), "unverified", result)
+                    self.assertEqual(official_channel._read(response)["state"], "transport_written")
+                    scopes = recipes.list_scopes(self.root, client="claude")["scopes"]
+                    self.assertFalse(any(s["scope"] in {family_a, family_b} for s in scopes))
 
     def test_retired_legacy_explains_queue_host_and_registration_separately(self):
         self.retire_legacy()
@@ -177,8 +245,10 @@ class ClaudeRecipeTests(unittest.TestCase):
         self.assertEqual(self.decision()["state"], "canonical")
         accepted = sessions.notify(self.root, notice)
         self.assertEqual(accepted["status"], "already_admitted")
+        # A message-only read can train the recipe but cannot prove notification placement.
+        self.assertEqual(accepted["read_status"], "unverified")
         self.assertEqual(delivery_contract.acceptance(accepted, "queue", sessions.descriptor("claude"))["scope"],
-                         "original_session")
+                         "unknown")
         self.assertEqual(request.read_bytes(), before)
         sessions.notify(self.root, self.deliver("m-2"))
         self.legacy.assert_called_once()
